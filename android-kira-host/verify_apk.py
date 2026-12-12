@@ -4,7 +4,9 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import struct
+import urllib.request
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -53,9 +55,40 @@ def native_expectations(manifest, expected_abis, host_mode):
     }
 
 
-def verify(apk, expected_abis=None, host_mode=DEFAULT_HOST_MODE):
+def _upstream(endpoint):
+    request = urllib.request.Request('https://api.github.com/repos/xxynet/KiraAI/' + endpoint,
+                                     headers={'User-Agent': 'KiraAI-Android-release-check'})
+    with urllib.request.urlopen(request, timeout=25) as response:
+        return json.load(response)
+
+
+def verify_latest(pin, manifest, originals):
+    """Release-time check only. Do not change the lock or fetch code on a phone."""
+    release = _upstream('releases/latest')
+    version = release.get('tag_name')
+    if (release.get('draft') is not False or release.get('prerelease') is not False
+            or not isinstance(version, str) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version)
+            or version != pin['version']):
+        raise ValueError('The seed does not match the latest stable KiraAI release')
+    commit = _upstream('commits/' + version)['sha']
+    panels = [a for a in release['assets'] if a['name'] == 'dist.zip']
+    panel = pin['frontend']
+    if (not re.fullmatch('[a-f0-9]{40}', commit) or commit != pin['commit']
+            or len(panels) != 1 or panels[0]['size'] != panel['size']
+            or panels[0].get('digest') != 'sha256:' + panel['sha256']):
+        raise ValueError('Upstream KiraAI commit or dist.zip does not match official-seed.json')
+    repo = manifest['officialRepository']
+    if (repo['version'] != version or repo['initial_commit'] != commit
+            or manifest['frontendArtifact'] != {**panel, 'version': version}
+            or any(originals.get(key) != value for key, value in pin.items())):
+        raise ValueError('Prepared KiraAI assets do not match the verified release')
+
+
+def verify(apk, expected_abis=None, host_mode=DEFAULT_HOST_MODE, *, require_latest=False):
     manifest = json.loads((HERE / 'build/runtime/assets/host-runtime.json').read_text(encoding='utf-8'))
     originals = json.loads((HERE / 'build/runtime/official-source-integrity.json').read_text(encoding='utf-8'))
+    if require_latest:
+        verify_latest(json.loads((HERE / 'official-seed.json').read_text(encoding='utf-8')), manifest, originals)
     abis, required, native_profile = native_expectations(manifest, expected_abis, host_mode)
     with zipfile.ZipFile(apk) as package:
         if package.testzip() is not None:
@@ -151,9 +184,12 @@ if __name__ == '__main__':
                         help='Comma-separated ABI list from the same -PhostAbis build selection; never inferred from APK')
     parser.add_argument('--host-mode', default=DEFAULT_HOST_MODE,
                         help='Repository-owned versioned native host profile (default: %(default)s)')
+    parser.add_argument('--require-latest', action='store_true', help='Check the bundled pin against GitHub before publishing')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    result = verify(args.apk, args.expected_abis.split(','), args.host_mode)
+    result = verify(args.apk, args.expected_abis.split(','), args.host_mode, require_latest=args.require_latest)
+    if args.require_latest:
+        result['latest_stable_verified'] = True
     serialized = json.dumps(result, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

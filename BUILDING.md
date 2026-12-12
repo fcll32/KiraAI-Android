@@ -67,10 +67,20 @@ Provide `ORG_GRADLE_PROJECT_hostReleaseKeystore`, `ORG_GRADLE_PROJECT_hostReleas
 
 Outputs are under `android-kira-host/app/build/outputs/apk/` in the external copy. Before publishing to Release, check package ID, version, ABI, signature, size, SHA-256 and the APK/source relationship. Physical-device acceptance is a separate check.
 
-## Code 23 publication build / 本次打包
+## Code 24 publication build / 本次打包
 
-Code 23 used AAPT2, javac and D8. The build recompiled the Java host and all 21 Python runtime modules, using previously prepared Chaquopy dependencies from a checksum-verified APK. The build records include the assembly script, dependency identifiers, source file hashes and signature verification. A clean Gradle build has not been verified.
+Code 24 used AAPT2, javac and D8. The build recompiled the Java host and all 21 Python runtime modules, using previously prepared Chaquopy dependencies from a checksum-verified APK. The build records include the assembly script, dependency identifiers, source file hashes and signature verification. A clean Gradle build has not been verified.
 
 For the integration tests, set `KIRA_RUNTIME_BUILD` to the prepared `android-kira-host/build/runtime` directory and `KIRA_PIP_WHEEL` to the pinned pip wheel. Run `python3 -m unittest discover -s tests -v` from the host directory in the external build workspace.
 
 本次发布使用 AAPT2、javac 和 D8 重编宿主及 21 个 Python 模块，复用经摘要校验的 Chaquopy 依赖。完整构建记录在发布附件中。全新环境的 Gradle 构建尚未验证。
+
+### Release verification / 发布前核验
+
+From the prepared host workspace, run the following command with GitHub access.
+
+    python3 verify_apk.py <apk> --expected-abis arm64-v8a --require-latest
+
+The check fails if the stable tag, commit, panel size or panel SHA-256 differs from the pin, prepared assets or package. Update the pin and rebuild before publishing if the upstream release changes. Omit the flag for offline verification of a historical build.
+
+发布前联网核验上游正式版、源码提交和面板摘要。首装只使用 APK 内置的固定版本，覆盖安装保留已有核心。普通离线核验无需此选项。

@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
@@ -400,6 +401,109 @@ class KiraRestoreTests(unittest.TestCase):
                 patch.object(runtime, '_component_state') as published:
             runtime._restore_kira(self.root, self.home, io.BytesIO())
         return published
+
+    def imported(self, raw, extension='zip'):
+        digest = hashlib.sha256(raw).hexdigest()
+        name = f'import-{digest}.{extension}'
+        (self.folder / name).write_bytes(raw)
+        return name, digest
+
+    def panel(self, *entries):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for name, value in entries:
+                archive.writestr(name, value)
+        return self.imported(buf.getvalue())
+
+    def test_imported_mobile_tar_survives_retention_and_restores_without_metadata(self):
+        original, _ = self.backup(1)
+        name, digest = self.imported((self.folder / original).read_bytes(), 'tar')
+        self.backup(2)
+        self.backup(3)
+        self.assertFalse((self.folder / original).exists())
+        self.assertFalse((self.folder / (name + '.json')).exists())
+        self.request(filename=name, sha256=digest)
+        self.host_restore()
+        self.assertEqual((self.program / 'main.py').read_bytes(), REQUIRED['main.py'])
+
+    def test_imported_tar_is_fully_inspected_before_swap(self):
+        original, _ = self.forged(1, program={})
+        args = self.imported((self.folder / original).read_bytes(), 'tar')
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.restore(*args)
+        self.assert_untouched(before)
+
+    def test_panel_merge_keeps_program_unrelated_data_and_previous_copy(self):
+        (self.data / 'data.db-wal').write_bytes(b'stale')
+        name, digest = self.panel(('data.db', b'new'), ('config/settings.json', b'{}'),
+                                  ('plugins/imported.py', b'plugin'), ('dist/index.html', b'ignored'),
+                                  ('backups/a.zip', b'ignored'), ('data.db-wal', b'ignored'))
+        inode = self.program.stat().st_ino
+        self.request(filename=name, sha256=digest)
+        self.host_restore()
+        self.assertEqual(inode, self.program.stat().st_ino)
+        self.assertEqual((self.data / 'data.db').read_bytes(), b'new')
+        self.assertEqual((self.data / 'plugins/imported.py').read_bytes(), b'plugin')
+        self.assertTrue((self.data / 'plugins/new.py').is_file())
+        self.assertFalse((self.data / 'dist').exists() or (self.data / 'backups').exists())
+        self.assertFalse((self.data / 'data.db-wal').exists())
+        self.assertTrue(next(self.work.glob('previous-*/data/data.db-wal')).is_file())
+
+    def test_panel_rejects_unknown_traversal_and_live_links(self):
+        (self.data / 'config').symlink_to(self.outside.parent)
+        before = self.snapshot()
+        for name in ('../outside', '/absolute', 'a/../b', 'C:/outside', 'config/outside'):
+            args = self.panel(('data.db', b'new'), (name, b'bad'))
+            with self.assertRaises(ValueError):
+                self.restore(*args)
+            self.assert_untouched(before)
+        with self.assertRaises(ValueError):
+            self.restore(*self.panel(('unrelated.txt', b'unrelated')))
+        self.assert_untouched(before)
+
+    def test_panel_rejects_escaping_archive_link(self):
+        entry = zipfile.ZipInfo('plugins/escape')
+        entry.external_attr = 0o120777 << 16
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.restore(*self.panel(('data.db', b'new'), (entry, b'../../outside')))
+        self.assert_untouched(before)
+
+    def test_panel_budget_cancel_and_tamper_leave_originals(self):
+        before = self.snapshot()
+        args = self.panel(('config/a', b'new'))
+        with patch.object(backups, 'require_space', side_effect=SpaceUnavailable('full')), self.assertRaises(SpaceUnavailable):
+            self.restore(*args)
+        self.cancel.set()
+        with self.assertRaises(InstallationCancelled):
+            self.restore(*args)
+        self.cancel.clear()
+        (self.folder / args[0]).write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            self.restore(*args)
+        self.assert_untouched(before)
+
+    def test_panel_crash_recovers_before_and_after_delivery(self):
+        original = self.snapshot()
+        move = backups._move
+        for number in (1, 2):
+            calls = []
+            def crash(src, dst):
+                move(src, dst)
+                calls.append(src)
+                if len(calls) == number:
+                    raise Killed()
+            # A killed process cannot run its own exception handler. Recover on the next invocation.
+            with patch.object(backups, '_move', side_effect=crash), \
+                    patch.object(backups, 'recover_restore', side_effect=['none', Killed()]), self.assertRaises(Killed):
+                self.restore(*self.panel(('data.db', b'new')))
+            self.assertEqual(backups.recover_restore(self.home), 'rolled_back' if number == 1 else 'completed')
+            if number == 1:
+                self.assertEqual(self.snapshot(), original)
+            else:
+                self.assertEqual((self.data / 'data.db').read_bytes(), b'new')
+            self.assertEqual((self.program / 'main.py').read_bytes(), b'current main')
 
     def test_host_restores_only_the_archive_named_by_one_confirmed_request(self):
         name, digest = self.backup(1)

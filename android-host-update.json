@@ -3,12 +3,12 @@
   "channel": "android-linux-host",
   "application_id": "top.kira.pythonprobe",
   "version_name": "1.0.2",
-  "version_code": 23,
+  "version_code": 24,
   "min_sdk": 28,
   "apk": {
-    "url": "https://github.com/fcll32/KiraAI-Android/releases/download/v1.0.2-code23/KiraAI-Host-v1.0.2-code23-arm64.apk",
-    "size": 84224104,
-    "sha256": "95c177ae40f8f0995e6e4badf19c169f82b3a49607dd5139ad571871e3802e03"
+    "url": "https://github.com/fcll32/KiraAI-Android/releases/download/v1.0.2-code24/KiraAI-Host-v1.0.2-code24-arm64.apk",
+    "size": 84232296,
+    "sha256": "a2cb4ac34cc375330c42c2e56080d6f8e19eb98c93c0326c91acda77592a8dbd"
   },
-  "notes": "v1.0.2 默认使用 HUD 首页，可切回经典版。KiraAI 首装版本升级至 v3.4.2，本机 QQ 桥接改用 SnowLuma v2.4.3。旧桥接数据保留在原目录，首次使用 SnowLuma 需单独登录 QQ 并检查连接设置。"
+  "notes": "打开「KiraAI 备份管理」可导入手机版 TAR 或官方面板 ZIP，手动确认恢复后才会应用。首装固定使用 KiraAI v3.4.2，更新手机版保留现有核心和数据。"
 }

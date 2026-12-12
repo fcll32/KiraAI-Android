@@ -2,6 +2,7 @@ plugins {
     id 'com.android.application'
     id 'com.chaquo.python'
 }
+def kiraSeed = new groovy.json.JsonSlurper().parse(rootProject.file('official-seed.json'))
 def hostAbis = providers.gradleProperty('hostAbis').getOrElse('arm64-v8a,x86_64').split(',') as List
 // Release signing comes from Gradle properties (or ORG_GRADLE_PROJECT_* variables), never from the repository.
 def releaseKeystore = providers.gradleProperty('hostReleaseKeystore').orNull
@@ -13,8 +14,9 @@ android {
         applicationId 'top.kira.pythonprobe'
         minSdk 28
         targetSdk 35
-        versionCode 23
+        versionCode 24
         versionName '1.0.2'
+        buildConfigField 'String', 'KIRA_SEED_VERSION', groovy.json.JsonOutput.toJson(kiraSeed.version)
         ndk { abiFilters.addAll(hostAbis) }
         buildConfigField 'String', 'APK_UPDATE_MANIFEST', '"https://raw.githubusercontent.com/fcll32/KiraAI-Android/main/android-host-update.json"'
         buildConfigField 'String', 'APK_UPDATE_MIRROR', '"https://gh-proxy.org/"'

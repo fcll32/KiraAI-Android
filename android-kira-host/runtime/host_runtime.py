@@ -1658,15 +1658,17 @@ def _restore_kira(root, home, log):
         raise RestoreFailed(invalid) from None
     if folder.is_symlink() or archive.is_symlink() or not archive.is_file():
         raise RestoreFailed('所选备份已不存在，请在备份管理里重新选择')
-    state(home, 'starting', '正在核验备份并恢复 KiraAI 程序、配置、插件和聊天数据', stage='kira_restore')
+    state(home, 'starting', '正在核验并合并 KiraAI 面板数据' if filename.endswith('.zip')
+          else '正在核验备份并恢复 KiraAI 程序、配置、插件和聊天数据', stage='kira_restore')
     work = private_path(paths.state, 'restore')
     work.mkdir(parents=True, exist_ok=True)
-    # The replaced trees are moved aside, so the only extra space is the unpacked archive itself.
-    require_space('kira-restore', [Allocation('restore', work, archive.stat().st_size)],
-                  _operation_cancel, paths.state / SPACE_REPORT)
+    # A panel ZIP needs a private merge copy. Its expanded size is checked by _stage_panel.
+    if not filename.endswith('.zip'):
+        require_space('kira-restore', [Allocation('restore', work, archive.stat().st_size)],
+                      _operation_cancel, paths.state / SPACE_REPORT)
     try:
         result = restore_backup(home, folder, filename, digest, paths.from_guest(KIRA_PROGRAM), paths.data, _operation_cancel)
-    except InstallationCancelled:
+    except (InstallationCancelled, SpaceUnavailable):
         raise
     except Exception as error:
         log.write(('Kira restore failed: ' + type(error).__name__ + ': ' + str(error) + '\n').encode('utf-8'))
@@ -1675,8 +1677,9 @@ def _restore_kira(root, home, log):
         raise RestoreFailed('恢复在切换目录时中断，下次启动会自动回滚或完成，详情见 kira.log' if swapping
                             else '恢复未完成，当前程序和数据没有改动，详情见 kira.log') from error
     with suppress(OSError):
-        log.write(('Kira restore: ' + filename + ' restored; previous program and data kept in ' + result['previous'] + '\n').encode('utf-8'))
-    detail = '已从备份恢复；旧副本未完全清理' if result['cleanup_pending'] else '已从备份恢复；恢复前的程序和数据保留了一份'
+        log.write(('Kira restore: ' + filename + ' restored; previous content kept in ' + result['previous'] + '\n').encode('utf-8'))
+    detail = '已从备份恢复；旧副本未完全清理' if result['cleanup_pending'] else (
+        '已合并面板数据，原数据保留了一份' if filename.endswith('.zip') else '已从备份恢复；恢复前的程序和数据保留了一份')
     _component_state('kira', 'stopped', detail, installed=_kira_installed(root),
                      restored='backups/' + filename, version=None)
 

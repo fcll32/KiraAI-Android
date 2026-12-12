@@ -13,6 +13,8 @@ import stat
 import tarfile
 import time
 import uuid
+import zipfile
+from storage_space import Allocation, REPORT, require_space, tree_size, zip_bytes
 from runtime_records import write_json
 from linux_installer import InstallationCancelled, checkpoint
 from runtime_cache import SOURCE_FILES as RESTORE_REQUIRED
@@ -20,6 +22,7 @@ from runtime_paths import KIRA_DATA, KIRA_PROGRAM, RuntimePaths, private_path, r
 
 LIMIT = 2
 NAME = re.compile(r'kira-\d{8}-\d{6}-[0-9a-f]{8}\.tar')
+IMPORTED = re.compile(r'import-([0-9a-f]{64})\.(tar|zip)')
 RESTORE_DIR = 'restore'
 RESTORE_JOURNAL = 'journal.json'
 RESTORE_SCHEMA = 'kira-restore/v1'
@@ -62,11 +65,22 @@ def _hash(path, cancel, before):
     return digest.hexdigest()
 
 
+class _BackupMember(tarfile.TarInfo):
+    def _proc_member(self, archive):
+        # tarfile reads extension bodies eagerly, before it yields the next member.
+        if self.size < 0 or self.type == tarfile.GNUTYPE_SPARSE or (
+                self.type in (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK,
+                              tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE)
+                and self.size > 1024 * 1024):
+            raise ValueError('Invalid backup member')
+        return super()._proc_member(archive)
+
+
 def _inspect(path, cancel):
     before = _regular(path)
     if before.st_size < 1024 or before.st_size % 512:
         raise ValueError('Backup archive is incomplete')
-    with tarfile.open(path, 'r:') as archive:
+    with tarfile.open(path, 'r:', tarinfo=_BackupMember) as archive:
         # Seek over file bodies. _hash reads all bytes once, including tar padding.
         for _ in _members(archive, cancel):
             pass
@@ -207,6 +221,8 @@ def _members(archive, cancel, required=RESTORE_REQUIRED):
         checkpoint(cancel)
         if count > RESTORE_MEMBER_LIMIT:
             raise ValueError('Backup archive contains too many objects')
+        if member.size < 0 or member.issparse():
+            raise ValueError('Invalid backup size or sparse object')
         kind, parts = _locate(member.name)
         if kind == 'program' and parts[:1] == ('venv',):
             raise ValueError('Backup unexpectedly contains a Python environment')
@@ -261,7 +277,7 @@ def _extract(archive_path, stage, cancel, required):
     for _, kind in _ROOTS:
         os.mkdir(stage / kind, 0o700)
     directories = []
-    with tarfile.open(archive_path, 'r:') as archive:
+    with tarfile.open(archive_path, 'r:', tarinfo=_BackupMember) as archive:
         for member, kind, parts in _members(archive, cancel, required):
             base = stage / kind
             if member.isdir():
@@ -302,6 +318,91 @@ def _extract(archive_path, stage, cancel, required):
     for target, mode, mtime in reversed(directories):
         os.chmod(target, (mode & 0o777) | 0o700)
         os.utime(target, (mtime, mtime))
+
+
+def _panel_members(archive, cancel):
+    seen = set()
+    recognized = False
+    for member in archive.infolist():
+        checkpoint(cancel)
+        name = member.orig_filename
+        parts = name.removesuffix('/').split('/')
+        if (name != member.filename or '\\' in name or ':' in name or any(p in ('', '.', '..') for p in parts)
+                or len(parts) > 128 or tuple(parts) in seen or member.flag_bits & 1):
+            raise ValueError('Invalid or duplicate panel backup path')
+        seen.add(tuple(parts))
+        if (parts[0] in ('backups', 'dist', 'updates', 'temp')
+                or name.endswith(('-wal', '-shm', '-journal')) and name.rsplit('-', 1)[0].endswith(('.db', '.sqlite', '.sqlite3'))):
+            continue
+        kind = stat.S_IFMT(member.external_attr >> 16)
+        if kind not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+            raise ValueError('Unexpected panel backup object')
+        if member.is_dir() != (kind == stat.S_IFDIR) and kind != 0:
+            raise ValueError('Inconsistent panel directory entry')
+        if not member.is_dir() and kind != stat.S_IFLNK:
+            recognized |= (name in ('data.db', 'persona.txt') or
+                           name.startswith(('config/', 'plugins/', 'plugin_data/', 'webchat/')))
+        yield member, parts, kind
+    if not recognized:
+        raise ValueError('Not a KiraAI panel data backup')
+
+
+def _stage_panel(path, stage, data, cancel, state):
+    """Mirror the panel's merge semantics on a private copy. Never write through existing links."""
+    def copy_file(src, dst):
+        _regular(Path(src))
+        with open(src, 'rb') as source, open(dst, 'xb') as output:
+            copy_stream(source, output)
+        shutil.copystat(src, dst, follow_symlinks=False)
+
+    def copy_stream(source, output):
+        while block := source.read(128 * 1024):
+            checkpoint(cancel)
+            output.write(block)
+
+    with zipfile.ZipFile(path) as archive:
+        needed = zip_bytes(archive, cancel) + tree_size(data, cancel)['copy_bytes']
+        require_space('kira-restore', [Allocation('restore', stage, needed)], cancel, state / REPORT)
+        members = list(_panel_members(archive, cancel))
+        if data.exists():
+            shutil.copytree(data, stage, symlinks=True, copy_function=copy_file)
+        else:
+            stage.mkdir(mode=0o700)
+        links = []
+        for member, parts, kind in members:
+            checkpoint(cancel)
+            if member.is_dir():
+                _real_directory(stage, parts)
+                continue
+            target = _real_directory(stage, parts[:-1]) / parts[-1]
+            if os.path.lexists(target):
+                _regular(target)
+                target.unlink()
+            if kind == stat.S_IFLNK:
+                if member.file_size > 4096:
+                    raise ValueError('Oversized link in panel backup')
+                link = archive.read(member).decode('utf-8')
+                if link.startswith('/') or '\\' in link or ':' in link:
+                    raise ValueError('Expected a relative panel link')
+                _check_link(parts, link)
+                links.append((target, link))
+                continue
+            with archive.open(member) as source, target.open('xb') as output:
+                copy_stream(source, output)
+                if output.tell() != member.file_size:
+                    raise ValueError('Truncated panel backup')
+            if member.external_attr >> 16 & 0o111:
+                target.chmod(0o700)
+            # A snapshot must never be opened together with the previous database's journal.
+            if target.name.endswith(('.db', '.sqlite', '.sqlite3')):
+                for suffix in ('-wal', '-shm', '-journal'):
+                    target.with_name(target.name + suffix).unlink(missing_ok=True)
+        for target, link in links:
+            checkpoint(cancel)
+            os.symlink(link, target)
+        for target, _ in links:
+            if not target.resolve().is_relative_to(stage.resolve()):
+                raise ValueError('Link escapes panel data')
 
 
 def _restore_work(home):
@@ -368,6 +469,8 @@ def recover_restore(home):
         raise ValueError('Restore journal is invalid; program and data were left untouched')
     program = private_path(home, journal['program'])
     targets = _restore_targets(home, program, private_path(home, journal['data']))
+    if journal.get('data_only') is True:
+        targets = {'data': targets['data']}
     # Both old trees move first, then the new program, then the new data. Validate
     # the entire snapshot before moving anything: a missing stage is not proof of delivery.
     staged, live, saved = set(), set(), set()
@@ -390,7 +493,7 @@ def recover_restore(home):
         raise ValueError('Restore journal does not match the directories on disk')
     outcome = 'completed'
     if staged:
-        if 'program' not in staged:
+        if 'program' in targets and 'program' not in staged:
             _move(program, stage / 'program')
         for kind, target in targets.items():
             if kind in saved:
@@ -401,7 +504,7 @@ def recover_restore(home):
 
 
 def _finish_restore(work, journal, stage, previous, program, outcome):
-    if outcome == 'completed':
+    if outcome == 'completed' and not journal.get('data_only'):
         # The virtual environment belongs to the base system, not to the archive: carry it over.
         venv = previous / 'program' / 'venv'
         if os.path.lexists(venv) and not os.path.lexists(program / 'venv'):
@@ -429,12 +532,17 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
     linux-runtime/restore/previous-*, and the existing venv is carried over.
     """
     home, folder, program, data = Path(home), Path(folder), Path(program), Path(data)
-    if folder.is_symlink() or not folder.is_dir() or not isinstance(filename, str) or not NAME.fullmatch(filename):
+    imported = IMPORTED.fullmatch(filename) if isinstance(filename, str) else None
+    if (folder.is_symlink() or not folder.is_dir() or not isinstance(filename, str)
+            or not (NAME.fullmatch(filename) or imported)):
         raise ValueError('Invalid private backup source')
     recover_restore(home)
     work = _restore_work(home)
     work.mkdir(parents=True, exist_ok=True)
     targets = _restore_targets(home, program, data)
+    panel = filename.endswith('.zip')
+    if panel:
+        targets = {'data': data}
     for kind, target in targets.items():
         if target.is_symlink() or (os.path.lexists(target) and not target.is_dir()):
             raise ValueError('Current ' + kind + ' location is not a private directory')
@@ -442,7 +550,17 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
             raise ValueError('Restore cannot swap directories across storage volumes')
     relative = {kind: path.resolve().relative_to(home.resolve()).as_posix() for kind, path in targets.items()}
     archive = folder / filename
-    record, info = _completed(archive, cancel)
+    if imported:
+        if expected_sha256 != imported.group(1):
+            raise ValueError('Import does not match the selected digest')
+        if panel:
+            info = _regular(archive)
+            digest = _hash(archive, cancel, info)
+        else:
+            info, digest = _inspect(archive, cancel)
+        record = _record(archive, info, digest)
+    else:
+        record, info = _completed(archive, cancel)
     if expected_sha256 is not None and record['sha256'] != expected_sha256:
         raise ValueError('Backup changed after it was chosen for restoration')
     # Leftover staging from an earlier cancelled or crashed attempt is never part of a journalled swap.
@@ -452,7 +570,10 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
     stage = work / ('stage-' + uuid.uuid4().hex)
     os.mkdir(stage, 0o700)
     try:
-        _extract(archive, stage, cancel, required)
+        if panel:
+            _stage_panel(archive, stage / 'data', data, cancel, RuntimePaths(home).state)
+        else:
+            _extract(archive, stage, cancel, required)
         if _identity(info) != _identity(_regular(archive)):
             raise ValueError('Backup changed during restoration')
         checkpoint(cancel)
@@ -464,6 +585,7 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
     os.mkdir(previous, 0o700)
     journal = {'schema': RESTORE_SCHEMA, 'state': 'swapping', 'stage': stage.name, 'previous': previous.name,
                'filename': filename, 'sha256': record['sha256'], **relative,
+               'program': program.relative_to(home).as_posix(), 'data_only': panel,
                'originals': sorted(kind for kind, path in targets.items() if path.is_dir()),
                'started_at_unix_ms': int(time.time() * 1000)}
     _write_record(work / RESTORE_JOURNAL, journal)

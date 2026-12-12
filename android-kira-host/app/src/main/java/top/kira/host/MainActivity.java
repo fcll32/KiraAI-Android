@@ -1433,7 +1433,7 @@ public final class MainActivity extends Activity {
         brandCopy.addView(strap, strapParams);
         badge.addView(brandCopy, new LinearLayout.LayoutParams(0, -2, 1));
         content.addView(badge, new LinearLayout.LayoutParams(-1, -2));
-        TextView intro = dialogCopy(content, "在手机本地管理 KiraAI 与 SnowLuma。\n组件启停、环境状态与官方面板，集中在一个应用中。", 13, MUTED, 8, 13);
+        TextView intro = dialogCopy(content, "首装内置 KiraAI " + BuildConfig.KIRA_SEED_VERSION + "。\n更新手机版会保留已安装的核心和数据。", 13, MUTED, 8, 13);
         intro.setGravity(Gravity.LEFT);
         TextView build = dialogCopy(content, "版本 " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE, 12, MUTED, 0, 12);
         build.setGravity(Gravity.CENTER);

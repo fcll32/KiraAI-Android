@@ -38,7 +38,7 @@ import java.util.concurrent.Future;
 
 /** Menu-only backup inventory, explicit export/delete/restore, and the existing host backup action. */
 final class KiraBackupManager {
-    private static final int EXPORT = 46;
+    private static final int EXPORT = 46, IMPORT = 47;
     private final Activity activity;
     private final Runnable create, restore;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -55,6 +55,8 @@ final class KiraBackupManager {
         long size, modified, created;
         boolean complete;
         String sha = "";
+        boolean imported() { return file.getName().startsWith("import-"); }
+        boolean panel() { return file.getName().endsWith(".zip"); }
     }
 
     KiraBackupManager(Activity activity, Runnable create, Runnable restore) {
@@ -69,14 +71,23 @@ final class KiraBackupManager {
         if (dialog != null && dialog.isShowing()) return;
         LinearLayout content = ShellCards.column(activity, 20);
         TextView description = ShellCards.text(activity,
-            "保存程序、配置、插件与聊天，随时导出到自己的存储位置。", 13, ShellTheme.MUTED);
+            "支持手机版 TAR 和官方面板 ZIP。导入后需手动恢复，请只使用可信备份。", 13, ShellTheme.MUTED);
         content.addView(description,new LinearLayout.LayoutParams(-1,-2));
         Button add = new Button(activity);
         add.setText("新建备份");
         ShellDialogs.tintButton(add, ShellTheme.ACCENT, true);
         LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(-1, dp(48));
         addParams.topMargin = dp(13); addParams.bottomMargin = dp(12);
-        content.addView(add, addParams);
+        LinearLayout controls = new LinearLayout(activity);
+        controls.addView(add, new LinearLayout.LayoutParams(0, -1, 1));
+        Button pick = new Button(activity);
+        pick.setText("导入备份");
+        ShellDialogs.tintButton(pick, ShellTheme.ACCENT, false);
+        LinearLayout.LayoutParams pickParams = new LinearLayout.LayoutParams(0, -1, 1);
+        pickParams.leftMargin = dp(10);
+        controls.addView(pick, pickParams);
+        pick.setOnClickListener(view -> chooseBackup());
+        content.addView(controls, addParams);
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
         content.addView(list, new LinearLayout.LayoutParams(-1, -2));
@@ -115,10 +126,10 @@ final class KiraBackupManager {
                 ui(() -> {
                     if (generation != current || listingRevision != revision || dialog == null) return;
                     list.removeAllViews();
-                    long complete = entries.stream().filter(item -> item.complete).count();
+                    long complete = entries.stream().filter(item -> item.complete && !item.imported()).count();
                     inventory(list, complete, entries.size());
                     if (entries.isEmpty()) {
-                        TextView empty = text("还没有备份\n新建一份，保存当前的 KiraAI。", 14);
+                        TextView empty = text("还没有备份\n可新建备份，或从文件导入。", 14);
                         empty.setGravity(Gravity.CENTER);
                         empty.setPadding(dp(16), dp(18), dp(16), dp(18));
                         list.addView(empty, new LinearLayout.LayoutParams(-1, -2));
@@ -151,12 +162,12 @@ final class KiraBackupManager {
         count.setTextColor(ShellTheme.ACCENT);
         count.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         summary.addView(count, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView caption = text("已完成备份\n共 " + total + " 份档案", 12);
+        TextView caption = text("本机完整备份\n共 " + total + " 份档案", 12);
         caption.setGravity(Gravity.END);
         caption.setTextColor(ShellTheme.MUTED);
         summary.addView(caption);
         list.addView(summary, new LinearLayout.LayoutParams(-1, -2));
-        TextView policy = text("完整备份最多保留 2 份，新备份核验成功后替换最旧一份；中断和未核验文件保留。", 11);
+        TextView policy = text("本机新建的完整备份保留最近 2 份。导入文件单独保留，可手动删除。", 11);
         policy.setTextColor(ShellTheme.MUTED);
         policy.setPadding(dp(2), dp(10), dp(2), dp(10));
         list.addView(policy);
@@ -175,7 +186,7 @@ final class KiraBackupManager {
         row.setBackground(folderSurface(20, ShellTheme.SURFACE, ShellTheme.PEARL_END));
         LinearLayout top = new LinearLayout(activity);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView kind = text("KiraAI 备份", 11);
+        TextView kind = text(entry.panel() ? "面板数据 · ZIP" : entry.imported() ? "导入的完整备份 · TAR" : "KiraAI 备份", 11);
         kind.setTypeface(Typeface.MONOSPACE);
         kind.setTextColor(ShellTheme.MUTED);
         top.addView(kind, new LinearLayout.LayoutParams(0, -2, 1));
@@ -188,9 +199,9 @@ final class KiraBackupManager {
         TextView date = text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(new Date(entry.created)), 17);
         date.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         facts.addView(date);
-        TextView name = text(entry.file.getName(), 11); name.setTextColor(ShellTheme.MUTED); facts.addView(name);
+        TextView name = text(entry.imported() ? "SHA-256  " + entry.file.getName().substring(7, 23) + "…" : entry.file.getName(), 11); name.setTextColor(ShellTheme.MUTED); facts.addView(name);
         row.addView(facts);
-        ShellCards.badge(row, entry.complete ? "已校验 · 可导出" : "待核验 · 请保留原文件", entry.complete ? ShellTheme.SKY_INK : ShellTheme.ACCENT);
+        ShellCards.badge(row, entry.complete ? (entry.imported() ? "已导入 · 恢复时校验内容" : "已校验 · 可导出") : "待核验 · 请保留原文件", entry.complete ? ShellTheme.SKY_INK : ShellTheme.ACCENT);
         View divider = new View(activity);
         divider.setBackgroundColor(ShellTheme.LINE);
         LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(-1, dp(1));
@@ -208,7 +219,10 @@ final class KiraBackupManager {
         LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(48), 1); deleteParams.leftMargin = dp(8);
         actions.addView(delete, deleteParams); row.addView(actions);
         recover.setOnClickListener(view -> ShellDialogs.builder(activity, ShellDialogs.Card.ARCHIVE).setTitle("恢复这份备份？")
-            .setMessage(entry.file.getName() + "\n当前的程序、配置、插件和聊天会被这份备份替换。恢复期间 KiraAI 会暂时停止，完成后回到此前的运行状态。"
+            .setMessage((entry.panel() ? "将合并面板数据，覆盖同名配置、插件和聊天文件，保留当前核心。"
+                    : "当前的程序、配置、插件和聊天会被这份备份替换。")
+                + (entry.imported() ? "\n备份可能包含可执行程序或插件，请确认来源可信。" : "")
+                + "\n恢复期间 KiraAI 会暂时停止，完成后回到此前的运行状态。"
                 + "\n被替换的当前内容会在应用内保留一份；上一次恢复留下的那份会被清除。")
             .setNegativeButton("取消", null).setPositiveButton("恢复", (confirm, which) -> requestRestore(entry)).show());
         export.setOnClickListener(view -> export(entry));
@@ -258,11 +272,15 @@ final class KiraBackupManager {
         if (files == null) throw new IOException("Cannot list backups");
         for (File file : files) {
             if (destroyed || Thread.currentThread().isInterrupted()) throw new IOException("Closed");
-            if (!file.getName().matches("kira-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\\.tar")
+            boolean imported = file.getName().matches("import-[0-9a-f]{64}\\.(tar|zip)");
+            if ((!imported && !file.getName().matches("kira-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\\.tar"))
                 || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
             Entry entry = new Entry(); entry.file = file; entry.size = file.length(); entry.modified = file.lastModified(); entry.created = entry.modified;
             File metadata = new File(directory, file.getName() + ".json");
-            if (!Files.isSymbolicLink(metadata.toPath()) && metadata.isFile() && metadata.length() <= 8192) {
+            if (imported) {
+                entry.sha = file.getName().substring(7, 71);
+                entry.complete = entry.sha.equals(hash(entry));
+            } else if (!Files.isSymbolicLink(metadata.toPath()) && metadata.isFile() && metadata.length() <= 8192) {
                 try {
                     JSONObject record = new JSONObject(new String(Files.readAllBytes(metadata.toPath()), StandardCharsets.UTF_8));
                     String expected = record.optString("sha256");
@@ -312,11 +330,75 @@ final class KiraBackupManager {
         pendingExport = entry;
         try {
             activity.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("application/x-tar").putExtra(Intent.EXTRA_TITLE, entry.file.getName()), EXPORT);
+                .setType(entry.panel() ? "application/zip" : "application/x-tar").putExtra(Intent.EXTRA_TITLE, entry.file.getName()), EXPORT);
         } catch (RuntimeException failure) { pendingExport = null; message("无法打开保存位置选择器"); }
     }
 
+    private void chooseBackup() {
+        if (busy || pendingExport != null || !BackupExportTask.available()) {
+            message("请等待上一项操作完成"); return;
+        }
+        try {
+            activity.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT);
+        } catch (RuntimeException failure) { message("无法打开系统文件选择器"); }
+    }
+
+    private void importFile(Uri uri) {
+        if (busy || !"content".equals(uri.getScheme())) { message("请重新选择备份文件"); return; }
+        if (dialog != null) dialog.dismiss();
+        CancellationSignal signal = new CancellationSignal();
+        BackupExportTask task = new BackupExportTask(signal::cancel);
+        exportTask = task;
+        busy = true;
+        TextView label = text("正在读取文件…", 14);
+        LinearLayout body = ShellCards.column(activity, 20);
+        body.addView(label);
+        ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setIndeterminate(true);
+        body.addView(bar);
+        Runnable cancel = () -> {
+            if (exportTask == task && task.cancel()) { finishExport(); message("已取消导入"); show(); }
+        };
+        progress = ShellDialogs.builder(activity, ShellDialogs.Card.ARCHIVE).setTitle("导入 KiraAI 备份")
+            .setView(body).setNegativeButton("取消", (d, which) -> cancel.run()).create();
+        progress.setOnCancelListener(d -> cancel.run());
+        progress.show();
+        String[] error = {"无法读取备份，请检查文件和可用空间"};
+        boolean started = task.start(() -> {
+            try (AssetFileDescriptor descriptor = activity.getContentResolver().openAssetFileDescriptor(uri, "r", signal)) {
+                if (descriptor == null) return;
+                task.checkpoint();
+                try (InputStream input = descriptor.createInputStream()) {
+                    task.attach(input);
+                    long[] next = {0};
+                    BackupImport.copy(folder().toPath(), input, descriptor.getLength(), task, count -> {
+                        long now = SystemClock.elapsedRealtime();
+                        if (now < next[0]) return;
+                        next[0] = now + 160;
+                        ui(() -> { if (exportTask == task) label.setText("已读取 " + RuntimeStatus.bytes(count)); });
+                    });
+                }
+            } catch (java.nio.file.FileAlreadyExistsException duplicate) { error[0] = "这份备份已导入"; }
+            catch (BackupImport.Full full) { error[0] = "存储空间不足，无法导入"; }
+            catch (BackupImport.Invalid | java.util.zip.ZipException bad) { error[0] = "请选择完整的手机版 TAR 或官方面板 ZIP（解压后最多 4 GiB）"; }
+            catch (Exception ignored) { /* Keep the generic provider error. */ }
+        }, () -> ui(() -> {
+            if (exportTask != task) return;
+            finishExport();
+            message(task.committed() ? "已导入，点击恢复后才会应用" : error[0]);
+            show();
+        }));
+        if (!started) { finishExport(); message("请等待上一项操作完成"); show(); }
+    }
+
     boolean result(int request, int result, Intent data) {
+        if (request == IMPORT) {
+            if (!destroyed && result == Activity.RESULT_OK && data != null && data.getData() != null)
+                importFile(data.getData());
+            return true;
+        }
         if (request != EXPORT) return false;
         Entry entry = pendingExport; pendingExport = null;
         if (destroyed || entry == null || result != Activity.RESULT_OK || data == null || data.getData() == null) return true;

@@ -18,6 +18,43 @@ SPEC = importlib.util.spec_from_file_location('host_apk_verifier', HOST / 'verif
 verifier = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(verifier)
 
+class LatestSeedTests(unittest.TestCase):
+    def setUp(self):
+        self.pin = json.loads((HOST / 'official-seed.json').read_text())
+        version, panel = self.pin['version'], self.pin['frontend']
+        self.manifest = {'officialRepository': {'version': version, 'initial_commit': self.pin['commit']},
+                         'frontendArtifact': {**panel, 'version': version}}
+        self.release = {'tag_name': version, 'draft': False, 'prerelease': False, 'assets': [
+            {'name': 'dist.zip', 'size': panel['size'], 'digest': 'sha256:' + panel['sha256']}]}
+
+    def check(self, **changes):
+        with patch.object(verifier, '_upstream', side_effect=[{**self.release, **changes},
+                                                              {'sha': self.pin['commit']}]):
+            verifier.verify_latest(self.pin, self.manifest, self.pin)
+
+    def test_current_pin(self):
+        self.check()
+
+    def test_stale_or_unstable(self):
+        for change in ({'tag_name': 'v999.0.0'}, {'draft': True}, {'prerelease': True}):
+            with self.assertRaises(ValueError):
+                self.check(**change)
+
+    def test_dist_required_with_digest(self):
+        for assets in ([], [{**self.release['assets'][0], 'digest': None}], self.release['assets'] * 2):
+            with self.assertRaises(ValueError):
+                self.check(assets=assets)
+
+    def test_prepared_assets_must_match(self):
+        self.manifest['officialRepository']['initial_commit'] = '0' * 40
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_fail_closed_on_network_error(self):
+        with patch.object(verifier, '_upstream', side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            verifier.verify_latest(self.pin, self.manifest, self.pin)
+
+
 # Independent fixture contract for the standard Chaquopy 17.2 / Python 3.11 host.
 HOST_LIBRARIES = (
     'libchaquopy_java.so', 'libpython3.11.so', 'libpython3.so',
