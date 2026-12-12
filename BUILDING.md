@@ -67,9 +67,9 @@ Provide `ORG_GRADLE_PROJECT_hostReleaseKeystore`, `ORG_GRADLE_PROJECT_hostReleas
 
 Outputs are under `android-kira-host/app/build/outputs/apk/` in the external copy. Before publishing to Release, check package ID, version, ABI, signature, size, SHA-256 and the APK/source relationship. Physical-device acceptance is a separate check.
 
-## Code 24 publication build / 本次打包
+## Code 23 publication build / 本次打包
 
-Code 24 used AAPT2, javac and D8. The build recompiled the Java host and all 21 Python runtime modules, using previously prepared Chaquopy dependencies from a checksum-verified APK. The build records include the assembly script, dependency identifiers, source file hashes and signature verification. A clean Gradle build has not been verified.
+Code 23 used AAPT2, javac and D8. The build recompiled the Java host and all 21 Python runtime modules, using previously prepared Chaquopy dependencies from a checksum-verified APK. The build records include the assembly script, dependency identifiers, source file hashes and signature verification. A clean Gradle build has not been verified.
 
 For the integration tests, set `KIRA_RUNTIME_BUILD` to the prepared `android-kira-host/build/runtime` directory and `KIRA_PIP_WHEEL` to the pinned pip wheel. Run `python3 -m unittest discover -s tests -v` from the host directory in the external build workspace.
 

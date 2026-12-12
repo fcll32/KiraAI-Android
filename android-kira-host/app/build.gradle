@@ -14,7 +14,7 @@ android {
         applicationId 'top.kira.pythonprobe'
         minSdk 28
         targetSdk 35
-        versionCode 24
+        versionCode 23
         versionName '1.0.2'
         buildConfigField 'String', 'KIRA_SEED_VERSION', groovy.json.JsonOutput.toJson(kiraSeed.version)
         ndk { abiFilters.addAll(hostAbis) }

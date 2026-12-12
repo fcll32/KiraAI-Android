@@ -12,7 +12,7 @@ A community Android host for running KiraAI on ARM64 phones.
 
 ## What's new
 
-**KiraAI for Android v1.0.2 (build 24)** runs on ARM64 phones with Android 9 or later. The first launch requires internet access to prepare the Debian PRoot environment.
+**KiraAI for Android v1.0.2 (build 23)** runs on ARM64 phones with Android 9 or later. The first launch requires internet access to prepare the Debian PRoot environment.
 
 - Choose **Import backup** in KiraAI backup management. Mobile TAR files restore the program and data. Panel ZIP files merge data and keep the installed core. Select **Restore** and confirm only if you trust the file.
 - The HUD home screen is now the default. Tap the status bar for details or switch back to the classic layout. The app remembers your choice.
@@ -21,13 +21,13 @@ A community Android host for running KiraAI on ARM64 phones.
 
 ## Download and install
 
-[Download the ARM64 APK](https://github.com/fcll32/KiraAI-Android/releases/download/v1.0.2-code24/KiraAI-Host-v1.0.2-code24-arm64.apk) · [Release notes](https://github.com/fcll32/KiraAI-Android/releases/tag/v1.0.2-code24)
+[Download the ARM64 APK](https://github.com/fcll32/KiraAI-Android/releases/download/v1.0.2-code23/KiraAI-Host-v1.0.2-code23-arm64.apk) · [Release notes](https://github.com/fcll32/KiraAI-Android/releases/tag/v1.0.2-code23)
 
-You can install this release over builds 22 and 23. Back up your data before updating. If Android reports a signature mismatch, keep your existing installation.
+Back up your data before updating. If you already have an earlier APK with the same build number, download and install this APK manually. Keep any newer build installed. If Android reports a signature mismatch, keep your existing installation.
 
 ### In-app updates
 
-On builds 22 and 23, select **Check for updates** in the app. If an older build still uses a retired official URL, set the APK update manifest to the following URL and check again. You can keep a custom update source.
+On build 22, select **Check for updates** in the app. If an older build still uses a retired official URL, set the APK update manifest to the following URL and check again. You can keep a custom update source.
 
 ```text
 https://raw.githubusercontent.com/fcll32/KiraAI-Android/main/android-host-update.json
@@ -35,7 +35,7 @@ https://raw.githubusercontent.com/fcll32/KiraAI-Android/main/android-host-update
 
 ## Source and build
 
-[Tagged source](https://github.com/fcll32/KiraAI-Android/tree/v1.0.2-code24) · [Build instructions](BUILDING.md) · [Runtime guide](ANDROID_LINUX_RUNTIME.md)
+[Tagged source](https://github.com/fcll32/KiraAI-Android/tree/v1.0.2-code23) · [Build instructions](BUILDING.md) · [Runtime guide](ANDROID_LINUX_RUNTIME.md)
 
 The project uses Android SDK 36, JDK 21, Gradle 9.2.1 and Chaquopy 17.2.0. Prepare the external runtime archives and upstream source before building. The release includes dependency sources and build records.
 
