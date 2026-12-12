@@ -104,32 +104,6 @@ class RuntimeCacheTests(unittest.TestCase):
         self.complete(node=False)
         self.assertEqual(self.plan()['needed'], [self.node['filename']])
 
-    def test_only_bound_complete_attempt_copies_are_retired(self):
-        attempt = self.paths.state / 'napcat/attempts' / ('a' * 32)
-        copies = {'QQ.deb': self.artifact('QQ.deb', b'qq')}
-        self.write(attempt / 'QQ.deb', b'qq')
-        self.write(attempt / 'keep.log', b'evidence')
-        self.write(attempt / 'attempt.json', json.dumps({'state': 'installing', 'copies': copies}).encode())
-        with self.assertRaises(ValueError):
-            cache.retire_attempt(self.home, self.root, attempt, copies, self.cancel)
-        self.write(attempt / 'attempt.json', json.dumps({'state': 'complete', 'copies': copies}).encode())
-        cache.retire_attempt(self.home, self.root, attempt, copies, self.cancel)
-        self.assertFalse((attempt / 'QQ.deb').exists())
-        self.assertTrue((attempt / 'keep.log').exists())
-
-    def test_pending_or_outside_attempt_is_never_reclaimed(self):
-        copies = {'QQ.deb': self.artifact('QQ.deb', b'qq')}
-        outside = self.home / ('b' * 32)
-        attempt = self.paths.state / 'napcat/attempts' / ('c' * 32)
-        for folder in (outside, attempt):
-            self.write(folder / 'QQ.deb', b'qq')
-            self.write(folder / 'attempt.json', json.dumps({'state': 'complete', 'copies': copies}).encode())
-        self.write(self.root / '.napcat-host-pending.json', b'{}')
-        for folder in (outside, attempt):
-            with self.assertRaises(ValueError):
-                cache.retire_attempt(self.home, self.root, folder, copies, self.cancel)
-            self.assertEqual((folder / 'QQ.deb').read_bytes(), b'qq')
-
     def test_hardlinked_archive_is_retained(self):
         source = self.paths.state / 'downloads' / self.base['filename']
         destination = self.home / 'preserve'

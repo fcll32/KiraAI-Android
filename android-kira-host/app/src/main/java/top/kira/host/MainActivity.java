@@ -55,36 +55,37 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Set;
 
 public final class MainActivity extends Activity {
     private static final String PANEL = "http://127.0.0.1:5267/";
-    private static final String NAPCAT_PANEL = "http://127.0.0.1:6099/webui/";
+    private static final String SNOWLUMA_PANEL = "http://127.0.0.1:6099/";
     private static final int CHOOSE_UPLOAD = 41;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable refresh = new Runnable() {
-        @Override public void run() { render(); handler.postDelayed(this, 500); }
-    };
+    private RuntimeMonitor monitor;
     private SharedPreferences preferences;
     private ShellOnboarding onboarding;
-    private LinearLayout stageColumn;
+    private LinearLayout stageColumn, homeColumn, homeHeading, stylePicker;
+    private TextView homeTitle;
+    private Button classicChoice, hudChoice;
+    private ShellHud hud;
+    private ShellBackdrop backdrop;
+    private static final String HUD_HOME = "hud_home";
     private Set<String> selectedComponents;
-    private boolean legacyNapcatInstalled;
     private WebView web;
     private final WebView[] panelViews = new WebView[2];
     private final PanelDownloads[] panelDownloads = new PanelDownloads[2];
     private final boolean[] panelsLoaded = new boolean[2], panelLoading = new boolean[2];
+    private final String[] panelRunIds = new String[2];
     private final String[] panelHealth = {"unknown", "unknown"};
-    private int navigationGeneration;
-    private boolean navigationQueued;
-    private final long[] nextPanelAttempt = new long[2];
+    private int pendingPanel = -1;
+    private final Runnable loadTimeout = () -> {
+        if (pendingPanel < 0) return;
+        int index = pendingPanel;
+        panelFailed(index);
+        panelViews[index].stopLoading();
+    };
     private PanelWorkspace workspace;
     private LinearLayout header, dock, branding;
     private TextView brand, caption, localIndicator;
@@ -92,20 +93,18 @@ public final class MainActivity extends Activity {
     private ScrollView environment;
     private TextView title, detail, overallText, transferText, transferDetail;
     private TextView workspaceState;
-    private LinearLayout environmentCard;
+    private LinearLayout environmentCard, progressSection;
     private FrameLayout environmentFaces;
     private Button environmentFlip;
     private final TextView[] environmentComponents = new TextView[2];
-    private int aboutVersionTaps;
-    private long lastAboutVersionTap;
-    private boolean easterEggOpen;
     private ShellNavigation navigation;
     private ShellDrawer drawer;
     private Button menuButton;
+    private final int[] badgeStyles = {-1,-1};
     private final TextView[] componentBadge = new TextView[2];
     private final ArrayList<FrameLayout> componentCards = new ArrayList<>();
     private ProgressBar overallBar, transferBar;
-    private Button toggle, prepareStart;
+    private Button toggle, prepareStart, qqScreen, repairBridge;
     private final Button[] preparationPanels = new Button[2];
     private final TextView[] componentStatus = new TextView[2];
     private final Button[] componentStart = new Button[2], componentStop = new Button[2], componentRestart = new Button[2], panelButtons = new Button[2];
@@ -132,25 +131,31 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         preferences = getSharedPreferences("linux_host", Context.MODE_PRIVATE);
         selectedComponents = ComponentSelection.load(this);
-        legacyNapcatInstalled = ComponentSelection.legacyNapcat(this, true);
         updater = new ApkUpdater(this);
         updater.cleanStaleDownloads();
         backups = new KiraBackupManager(this, this::confirmKiraBackup, () -> invoke("kira", "restore"));
         buildLayout();
+        monitor = new RuntimeMonitor(this, handler, snapshot -> renderStatus(snapshot.status, snapshot.live));
+        RuntimeStatus.Snapshot current = monitor.current();
+        renderStatus(current.status, current.live);
         // 首次启动先看新手开始页；环境准备照常在下面自动开始，引导页关掉后就能看到进度。
         if (onboarding.firstRun()) onboarding.show();
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
-        if (!RuntimeStatus.automaticStartPaused(this) && !RuntimeStatus.alive(this)
-                && canStartSelected(RuntimeStatus.read(this))) sendComponentCommand("all", "start", true);
+        if (!RuntimeStatus.automaticStartPaused(this)) {
+            if (!current.live && canStartSelected(current.status)) sendComponentCommand("all", "start", true);
+        }
     }
 
     /** 引导之后光标要搭出来的主界面：顶栏三块、首页每一块、底栏。看不见的由 ShellOnboarding 跳过。 */
     private java.util.List<View> buildTargets() {
         java.util.List<View> targets=new java.util.ArrayList<>();
-        targets.add(menuButton); targets.add(branding); targets.add(localIndicator);
-        if (showingEnvironment && stageColumn!=null)
-            for (int index=0;index<stageColumn.getChildCount();index++) targets.add(stageColumn.getChildAt(index));
+        targets.add(menuButton); targets.add(branding); targets.add(hudChoice.isSelected() ? stylePicker : localIndicator);
+        if (showingEnvironment) {
+            if (!hudChoice.isSelected()) targets.add(homeHeading);
+            LinearLayout visible = hudChoice.isSelected() ? hud : stageColumn;
+            for (int i = 0; i < visible.getChildCount(); i++) targets.add(visible.getChildAt(i));
+        }
         targets.add(navigation);
         return targets;
     }
@@ -175,9 +180,9 @@ public final class MainActivity extends Activity {
         header.addView(branding,brandParams);
         brand = label(branding,"KiraAI",16); brand.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); brand.setPadding(0,0,0,0);
         caption = label(branding,"本机组件管理",11); caption.setTextColor(MUTED); caption.setPadding(0,dp(2),0,0);
-        localIndicator = new TextView(this); localIndicator.setText("● 未运行"); localIndicator.setTextSize(11);
+        localIndicator = new TextView(this); updateText(localIndicator, "● 未运行"); localIndicator.setTextSize(11);
         localIndicator.setTextColor(ShellTheme.INK); localIndicator.setPadding(dp(10),dp(7),dp(10),dp(7));
-        localIndicator.setBackground(ShellTheme.surface(this,0xFFFDF6FA,18,0xFFFFFFFF));
+        localIndicator.setBackground(ShellTheme.surface(this,0xFFF5F6FF,18,0xFFFFFFFF));
         header.addView(localIndicator); root.addView(header,new LinearLayout.LayoutParams(-1,-2));
 
         workspace = new PanelWorkspace(this); root.addView(workspace,new LinearLayout.LayoutParams(-1,0,1));
@@ -187,48 +192,63 @@ public final class MainActivity extends Activity {
         }
         web=panelViews[0];
         environment=new ScrollView(this); environment.setClipToPadding(false); environment.setVerticalScrollBarEnabled(false);
-        LinearLayout preparation=new LinearLayout(this); preparation.setOrientation(LinearLayout.VERTICAL); stageColumn=preparation;
-        preparation.setPadding(dp(20),dp(14),dp(20),dp(28));
-        // 卡片的柔光阴影要越过左右留白和叠卡自身的边界；按内边距或子视图边界裁剪会把光晕切成直边。
-        preparation.setClipToPadding(false); preparation.setClipChildren(false);
-        TextView kicker=ShellCards.text(this,"本机工作台",11,ShellTheme.MUTED); kicker.setLetterSpacing(.08f);
-        preparation.addView(kicker,new LinearLayout.LayoutParams(-1,-2));
-        TextView pageHeadline=ShellCards.text(this,"KiraAI 手机版",23,ShellTheme.INK);
-        pageHeadline.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        LinearLayout.LayoutParams headlineParams=new LinearLayout.LayoutParams(-1,-2); headlineParams.topMargin=dp(7); preparation.addView(pageHeadline,headlineParams);
-        TextView pageLede=ShellCards.text(this,"在手机上运行 KiraAI 与 NapCat。",13,ShellTheme.MUTED);
+        homeColumn = new LinearLayout(this);
+        homeColumn.setOrientation(LinearLayout.VERTICAL);
+        homeColumn.setPadding(dp(20), dp(8), dp(20), dp(22));
+        homeColumn.setClipChildren(false);
+        homeColumn.setClipToPadding(false);
+        LinearLayout heading = homeHeading = new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        homeTitle = ShellCards.text(this, "", getResources().getConfiguration().screenWidthDp < 360 ? 19 : 22, INK);
+        homeTitle.setAccessibilityHeading(true);
+        homeTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.addView(homeTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout picker = stylePicker = new LinearLayout(this);
+        picker.setBackground(new ShellGlass(this, 24, 0xAAFFFFFF, 0x88F0F3FF));
+        picker.setPadding(dp(3), 0, dp(3), 0);
+        classicChoice = homeChoice(picker, "经典", false);
+        hudChoice = homeChoice(picker, "HUD", true);
+        heading.addView(picker);
+        homeColumn.addView(heading, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout preparation = new LinearLayout(this);
+        preparation.setOrientation(LinearLayout.VERTICAL);
+        stageColumn = preparation;
+        preparation.setClipToPadding(false);
+        preparation.setClipChildren(false);
+        TextView pageLede=ShellCards.text(this,"在手机上运行 KiraAI 与 SnowLuma。",13,ShellTheme.MUTED);
         pageLede.setLineSpacing(dp(3),1f); LinearLayout.LayoutParams ledeParams=new LinearLayout.LayoutParams(-1,-2); ledeParams.topMargin=dp(4); preparation.addView(pageLede,ledeParams);
         TextView guideLink=ShellCards.text(this,"菜单里可管理令牌、备份、更新和日志  ›",12,ShellTheme.ACCENT);
-        LinearLayout.LayoutParams guideParams=new LinearLayout.LayoutParams(-1,-2); guideParams.topMargin=dp(8); preparation.addView(guideLink,guideParams);
+        LinearLayout.LayoutParams guideParams=new LinearLayout.LayoutParams(-1,-2); preparation.addView(guideLink,guideParams);
         guideLink.setMinHeight(dp(44)); guideLink.setGravity(Gravity.CENTER_VERTICAL);
         guideLink.setOnClickListener(view -> drawer.open()); ShellDialogs.pressFeedback(guideLink);
         LinearLayout hero=buildConnectionHero();
-        LinearLayout.LayoutParams heroParams=new LinearLayout.LayoutParams(-1,-2); heroParams.topMargin=dp(18); preparation.addView(hero,heroParams);
+        LinearLayout.LayoutParams heroParams=new LinearLayout.LayoutParams(-1,-2); heroParams.topMargin=dp(6); preparation.addView(hero,heroParams);
         TextView setupHeading=ShellCards.text(this,"连接准备",17,ShellTheme.INK); setupHeading.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        LinearLayout.LayoutParams setupHeadingParams=new LinearLayout.LayoutParams(-1,-2); setupHeadingParams.topMargin=dp(24); setupHeadingParams.bottomMargin=dp(8); preparation.addView(setupHeading,setupHeadingParams);
+        LinearLayout.LayoutParams setupHeadingParams=new LinearLayout.LayoutParams(-1,-2); setupHeadingParams.topMargin=dp(16); setupHeadingParams.bottomMargin=dp(8); preparation.addView(setupHeading,setupHeadingParams);
         preparation.addView(buildSetupDeck(),new LinearLayout.LayoutParams(-1,-2));
-        TextView setupHint=ShellCards.text(this,"轻点叠卡展开，选择对应操作；再次轻点可收起。",12,ShellTheme.MUTED);
-        LinearLayout.LayoutParams hintParams=new LinearLayout.LayoutParams(-1,-2); hintParams.topMargin=dp(8); preparation.addView(setupHint,hintParams);
         TextView moreHeading=ShellCards.text(this,"更多功能",17,ShellTheme.INK); moreHeading.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        LinearLayout.LayoutParams moreHeadingParams=new LinearLayout.LayoutParams(-1,-2); moreHeadingParams.topMargin=dp(24); moreHeadingParams.bottomMargin=dp(8); preparation.addView(moreHeading,moreHeadingParams);
+        LinearLayout.LayoutParams moreHeadingParams=new LinearLayout.LayoutParams(-1,-2); moreHeadingParams.topMargin=dp(16); moreHeadingParams.bottomMargin=dp(8); preparation.addView(moreHeading,moreHeadingParams);
         preparation.addView(buildFeatureStack(),new LinearLayout.LayoutParams(-1,-2));
         TextView componentHeading=ShellCards.text(this,"运行组件",17,ShellTheme.INK); componentHeading.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        LinearLayout.LayoutParams componentHeadingParams=new LinearLayout.LayoutParams(-1,-2); componentHeadingParams.topMargin=dp(24); componentHeadingParams.bottomMargin=dp(8); preparation.addView(componentHeading,componentHeadingParams);
-        addComponent(preparation,"kira","KiraAI",0); addComponent(preparation,"napcat","NapCat",1);
-        TextView footnote=ShellCards.text(this,"只有你允许的操作会触发组件动作。运行期间可随时停止。",12,ShellTheme.MUTED);
+        LinearLayout.LayoutParams componentHeadingParams=new LinearLayout.LayoutParams(-1,-2); componentHeadingParams.topMargin=dp(16); componentHeadingParams.bottomMargin=dp(8); preparation.addView(componentHeading,componentHeadingParams);
+        addComponent(preparation,"kira","KiraAI",0); addComponent(preparation,"snowluma","SnowLuma",1);
+        TextView footnote=ShellCards.text(this,"可单独启动或停止每个组件。",12,ShellTheme.MUTED);
         LinearLayout.LayoutParams footParams=new LinearLayout.LayoutParams(-1,-2); footParams.topMargin=dp(6); preparation.addView(footnote,footParams);
-        environment.addView(preparation);
+        homeColumn.addView(preparation, new LinearLayout.LayoutParams(-1, -2));
+        environment.addView(homeColumn);
+        backdrop = new ShellBackdrop(this);
         workspace.addPage(environment); workspace.addPage(panelViews[0]); workspace.addPage(panelViews[1]); workspace.showPage(0,false);
         dock=new LinearLayout(this); dock.setGravity(Gravity.CENTER); dock.setPadding(dp(20),dp(8),dp(20),dp(12));
         dock.setBackgroundColor(Color.TRANSPARENT); dock.setClipToPadding(false);
         navigation=new ShellNavigation(this,index -> {
-            if (index==0) showEnvironment(); else if (index==1 || index==2) showPanel(index==1 ? "kira" : "napcat");
+            if (index==0) showEnvironment(); else if (index==1 || index==2) showPanel(index==1 ? "kira" : "snowluma");
         });
         dock.addView(navigation,new LinearLayout.LayoutParams(-1,dp(68))); root.addView(dock,new LinearLayout.LayoutParams(-1,-2));
+        setHomeStyle(preferences.getBoolean(HUD_HOME, true));
         FrameLayout screen=new FrameLayout(this); screen.setFitsSystemWindows(true); screenFrame=screen;
         // 底色只在系统栏后面露出来（Android 15 起系统栏透明），夜间时跟着变深。
         screen.setBackgroundColor(ShellTheme.DAY_STATUS);
-        screen.addView(new ShellBackdrop(this),new FrameLayout.LayoutParams(-1,-1));
+        screen.addView(backdrop,new FrameLayout.LayoutParams(-1,-1));
         nightVeil=new View(this); nightVeil.setBackgroundColor(ShellTheme.NIGHT_PAGE); nightVeil.setAlpha(0f);
         nightVeil.setVisibility(View.INVISIBLE); nightVeil.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         screen.addView(nightVeil,new FrameLayout.LayoutParams(-1,-1));
@@ -238,83 +258,134 @@ public final class MainActivity extends Activity {
             @Override public void onOpenChanged(boolean open) {
                 root.setImportantForAccessibility(open ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
                 menuButton.setSelected(open); menuButton.setContentDescription(open ? "关闭菜单" : "打开菜单");
-                if (!open) menuButton.requestFocus();
+                if (open) render();
+                else menuButton.requestFocus();
             }
         });
         screen.addView(drawer,new FrameLayout.LayoutParams(-1,-1)); setContentView(screen);
         onboarding=new ShellOnboarding(this,screen,preferences,this::batterySettings,this::buildTargets,root,drawer);
     }
 
+    private Button homeChoice(LinearLayout picker, String text, boolean useHud) {
+        Button choice = new Button(this);
+        ShellTheme.textButton(choice);
+        choice.setText(text);
+        choice.setContentDescription(text + " 首页");
+        choice.setMinHeight(dp(48));
+        choice.setMinimumHeight(dp(48));
+        choice.setPadding(dp(8), 0, dp(8), 0);
+        choice.setOnClickListener(v -> {
+            if (choice.isSelected()) return;
+            setHomeStyle(useHud);
+            preferences.edit().putBoolean(HUD_HOME, useHud).apply();
+            render();
+            ShellTheme.reveal(useHud ? hud : stageColumn, 0);
+        });
+        picker.addView(choice, new LinearLayout.LayoutParams(dp(58), -2));
+        return choice;
+    }
+
+    private void setHomeStyle(boolean useHud) {
+        if (useHud && hud == null) {
+            hud = new ShellHud(this, toggle, this::showDeviceStatus);
+            for (int i = 0; i < 2; i++)
+                hud.addService(i, componentStatus[i], componentStart[i], componentStop[i],
+                    componentRestart[i], panelButtons[i], qqScreen, this::showRemoteSnowLuma);
+            homeColumn.addView(hud, new LinearLayout.LayoutParams(-1, -2));
+        }
+        for (Button choice : new Button[]{classicChoice, hudChoice}) {
+            boolean selected = useHud == (choice == hudChoice);
+            choice.setSelected(selected);
+            choice.setTextColor(selected ? BLUE : MUTED);
+            choice.setBackground(selected ? new android.graphics.drawable.InsetDrawable(
+                ShellTheme.frost(this, 21), 0, dp(3), 0, dp(3)) : null);
+            ShellTheme.lift(choice, selected ? 2 : 0);
+        }
+        backdrop.setHud(useHud);
+        navigation.setHud(useHud);
+        setDockHeight(compactChrome);
+        // HUD keeps a single header. Move the same selector so its focus and selected state stay in sync.
+        LinearLayout parent = useHud ? header : homeHeading;
+        if (stylePicker.getParent() != parent) {
+            ((LinearLayout) stylePicker.getParent()).removeView(stylePicker);
+            parent.addView(stylePicker);
+        }
+        homeTitle.setText("KiraAI 手机版");
+        homeHeading.setVisibility(useHud ? View.GONE : View.VISIBLE);
+        localIndicator.setVisibility(useHud || compactChrome ? View.GONE : View.VISIBLE);
+        stylePicker.setVisibility(compactChrome ? View.GONE : View.VISIBLE);
+        homeColumn.setPadding(dp(useHud ? 16 : 20), dp(useHud ? 16 : 8), dp(useHud ? 16 : 20), dp(22));
+        stageColumn.setVisibility(useHud ? View.GONE : View.VISIBLE);
+        if (hud != null) hud.setVisibility(useHud ? View.VISIBLE : View.GONE);
+        environment.scrollTo(0, 0);
+    }
+
     /** 双面同时测量；真实进度与操作区保持原位，翻面时不随文字或下载状态伸缩。 */
     private LinearLayout buildConnectionHero() {
         environmentCard = new LinearLayout(this);
         environmentCard.setOrientation(LinearLayout.VERTICAL);
-        environmentCard.setPadding(dp(18),dp(16),dp(18),dp(14));
-        environmentCard.setBackground(ShellTheme.glass(this,28).tint(ShellTheme.BLOOM_ROSE));
-        ShellTheme.lift(environmentCard,10);
+        environmentCard.setPadding(dp(16),dp(12),dp(16),dp(4));
+        environmentCard.setBackground(ShellTheme.glass(this,21).tint(ShellTheme.BLOOM_LAVENDER));
+        ShellTheme.lift(environmentCard,5);
         // 按钮的同色光晕要落进卡片留白里，不被内边距和子行边界切成直边。
         environmentCard.setClipToPadding(false); environmentCard.setClipChildren(false);
         environmentFaces = flipFrame();
-        LinearLayout front = new LinearLayout(this); front.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout heading = new LinearLayout(this); heading.setGravity(Gravity.CENTER_VERTICAL);
-        heading.addView(ShellCards.text(this,"环境准备",12,MUTED),new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout front = new LinearLayout(this);
+        front.setOrientation(LinearLayout.HORIZONTAL);
+        front.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
         workspaceState = ShellCards.text(this,"未运行",11,BLUE);
-        workspaceState.setPadding(dp(9),dp(4),dp(9),dp(4));
-        workspaceState.setBackground(ShellTheme.surface(this,ShellTheme.ROSE_SOFT,18,Color.TRANSPARENT));
-        heading.addView(workspaceState); front.addView(heading);
-        LinearLayout main = new LinearLayout(this); main.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout copy = new LinearLayout(this); copy.setOrientation(LinearLayout.VERTICAL);
+        copy.addView(workspaceState);
         title = ShellCards.text(this,"等待启动",18,INK);
         title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        title.setLines(2); title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        copy.addView(title,new LinearLayout.LayoutParams(-1,stableTextHeight(title,2)));
+        title.setMaxLines(2); title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setPadding(0,dp(3),0,dp(3));
+        copy.addView(title);
         detail = ShellCards.text(this,"准备本机环境与运行组件。",12,MUTED);
-        detail.setLines(2); detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        copy.addView(detail,new LinearLayout.LayoutParams(-1,stableTextHeight(detail,2)));
-        main.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
-        main.addView(ShellIcons.view(this,ShellIcons.HERO),new LinearLayout.LayoutParams(dp(92),dp(90)));
-        LinearLayout.LayoutParams mainParams = new LinearLayout.LayoutParams(-1,-2); mainParams.topMargin=dp(8);
-        front.addView(main,mainParams);
-        LinearLayout back = new LinearLayout(this); back.setOrientation(LinearLayout.VERTICAL); back.setVisibility(View.INVISIBLE);
-        TextView backTitle=ShellCards.text(this,"本机运行概览",17,INK);
-        backTitle.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); back.addView(backTitle);
-        TextView device=ShellCards.text(this,"Android "+Build.VERSION.RELEASE+" · 两项服务独立管理",11,MUTED);
-        device.setSingleLine(true); device.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams deviceParams=new LinearLayout.LayoutParams(-1,stableTextHeight(device,1)); deviceParams.topMargin=dp(5); back.addView(device,deviceParams);
+        detail.setMaxLines(2); detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        copy.addView(detail);
+        front.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+        front.addView(ShellIcons.view(this,ShellIcons.HERO),new LinearLayout.LayoutParams(dp(68),dp(68)));
+        LinearLayout back = new LinearLayout(this);
+        back.setOrientation(LinearLayout.VERTICAL);
+        back.setVisibility(View.INVISIBLE);
+        TextView backTitle=ShellCards.text(this,"本机运行概览 · Android "+Build.VERSION.RELEASE,13,INK);
+        backTitle.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        back.addView(backTitle);
         for(int i=0;i<2;i++) {
             LinearLayout row=new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(10),dp(4),dp(10),dp(4));
-            row.setBackground(ShellTheme.surface(this,i==0?ShellTheme.ROSE_SOFT:ShellTheme.LILAC_SOFT,16,Color.TRANSPARENT));
-            row.addView(ShellIcons.view(this,i==0?ShellIcons.CORE:ShellIcons.BRIDGE),new LinearLayout.LayoutParams(dp(36),dp(36)));
-            TextView name=ShellCards.text(this,i==0?"KiraAI":"NapCat",13,INK);
+            row.setPadding(dp(8),dp(2),dp(8),dp(2));
+            row.setBackground(ShellTheme.surface(this,i==0?ShellTheme.CORAL_SOFT:ShellTheme.SKY_SOFT,16,Color.TRANSPARENT));
+            row.addView(ShellIcons.view(this,i==0?ShellIcons.CORE:ShellIcons.BRIDGE),new LinearLayout.LayoutParams(dp(26),dp(26)));
+            TextView name=ShellCards.text(this,i==0?"KiraAI":"SnowLuma",13,INK);
             LinearLayout.LayoutParams nameParams=new LinearLayout.LayoutParams(0,-2,1); nameParams.leftMargin=dp(8);row.addView(name,nameParams);
-            environmentComponents[i]=ShellCards.text(this,"已停止",11,BLUE);
+            environmentComponents[i]=ShellCards.text(this,"已停止",11,i==0 ? ShellTheme.CORAL_INK : ShellTheme.SKY_INK);
             environmentComponents[i].setSingleLine(true); row.addView(environmentComponents[i],new LinearLayout.LayoutParams(-2,-2));
-            LinearLayout.LayoutParams rowParams=new LinearLayout.LayoutParams(-1,dp(44)); rowParams.topMargin=dp(8); back.addView(row,rowParams);
+            LinearLayout.LayoutParams rowParams=new LinearLayout.LayoutParams(-1,-2); rowParams.topMargin=dp(4); back.addView(row,rowParams);
         }
-        environmentFaces.addView(front,new FrameLayout.LayoutParams(-1,-2));
+        environmentFaces.addView(front,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER_VERTICAL));
         environmentFaces.addView(back,new FrameLayout.LayoutParams(-1,-2));
-        environmentCard.addView(environmentFaces,new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout.LayoutParams facesParams=new LinearLayout.LayoutParams(-1,-2);
+        facesParams.bottomMargin=dp(10);
+        environmentCard.addView(environmentFaces,facesParams);
         componentCards.add(environmentFaces);
-        overallText=ShellCards.text(this,"环境未运行",11,MUTED); overallText.setSingleLine(true);
-        LinearLayout.LayoutParams overallParams=new LinearLayout.LayoutParams(-1,stableTextHeight(overallText,1));overallParams.topMargin=dp(10);environmentCard.addView(overallText,overallParams);
-        overallBar=bar(environmentCard);
-        transferText=ShellCards.text(this,"启动后显示依赖下载与安装进度。",11,MUTED);
-        transferText.setSingleLine(true);transferText.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        environmentCard.addView(transferText,new LinearLayout.LayoutParams(-1,stableTextHeight(transferText,1)));
-        transferDetail=ShellCards.text(this,"",11,ShellTheme.MUTED);transferDetail.setSingleLine(true);transferDetail.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        environmentCard.addView(transferDetail,new LinearLayout.LayoutParams(-1,stableTextHeight(transferDetail,1)));
-        transferBar=bar(environmentCard);transferBar.setVisibility(View.INVISIBLE);
+
+        // 空闲时整段收起。准备过程中保留两行传输信息的位置，避免切换下载任务时按钮跳动。
+        progressSection=new LinearLayout(this);
+        progressSection.setOrientation(LinearLayout.VERTICAL);
+        environmentCard.addView(progressSection,new LinearLayout.LayoutParams(-1,-2));
+        overallText=progressLine();
+        overallBar=bar(progressSection);
+        transferText=progressLine();
+        transferDetail=progressLine();
+        transferBar=bar(progressSection);
         toggle=button("启动全部",view->toggleRuntime());styleButton(toggle,true);
-        environmentCard.addView(toggle,new LinearLayout.LayoutParams(-1,dp(48)));
+        environmentCard.addView(toggle,new LinearLayout.LayoutParams(-1,-2));
         LinearLayout links=new LinearLayout(this);
-        environmentFlip=button("运行概览  ↻",view->flipComponentCard(environmentFaces));
-        environmentFlip.setTextSize(12);
-        Button inspect=button("设备详情  ›",view->showDeviceStatus());inspect.setTextSize(12);
-        LinearLayout.LayoutParams flipParams=new LinearLayout.LayoutParams(0,dp(44),1);
-        links.addView(environmentFlip,flipParams);
-        LinearLayout.LayoutParams inspectParams=new LinearLayout.LayoutParams(0,dp(44),1);inspectParams.leftMargin=dp(8);links.addView(inspect,inspectParams);
-        LinearLayout.LayoutParams linksParams=new LinearLayout.LayoutParams(-1,-2);linksParams.topMargin=dp(8);environmentCard.addView(links,linksParams);
+        environmentFlip=addToolbar(links,"运行概览  ↻",view->flipComponentCard(environmentFaces));
+        addToolbar(links,"设备详情  ›",view->showDeviceStatus());
+        environmentCard.addView(links,new LinearLayout.LayoutParams(-1,-2));
         return environmentCard;
     }
 
@@ -324,16 +395,16 @@ public final class MainActivity extends Activity {
         dialogCopy(environment,"查看安装状态，或调整下次启动使用的环境变量。",12,MUTED,0,10);
         addInlineAction(environment,"查看设备状态",this::showDeviceStatus);
         addInlineAction(environment,"编辑环境变量",this::editEnvironment);
-        steps.addItem("01","准备运行环境","安装状态与自定义变量",BLUE,environment);
+        steps.addItem(ShellIcons.ENVIRONMENT,"准备运行环境","安装状态与自定义变量",environment);
         LinearLayout start = ShellCards.column(this,16);
-        dialogCopy(start,"启动本机环境，并依次准备 KiraAI 与 NapCat。各组件也可在下方单独启停。",12,MUTED,0,10);
+        dialogCopy(start,"启动本机环境，并依次准备 KiraAI 与 SnowLuma。各组件也可在下方单独启停。",12,MUTED,0,10);
         prepareStart = addInlineAction(start,"启动全部",this::startRuntime);
-        steps.addItem("02","启动运行组件","KiraAI 与 NapCat 独立管理",BLUE,start);
+        steps.addItem(ShellIcons.CORE,"启动运行组件","KiraAI 与 SnowLuma 独立管理",start);
         LinearLayout panels = ShellCards.column(this,16);
         dialogCopy(panels,"组件就绪后，进入各自的官方管理面板。",12,MUTED,0,10);
         preparationPanels[0] = addInlineAction(panels,"打开 KiraAI 面板",() -> showPanel("kira"));
-        preparationPanels[1] = addInlineAction(panels,"打开 NapCat 面板",() -> showPanel("napcat"));
-        steps.addItem("03","打开官方面板","账号、模型与业务配置",ShellTheme.TEAL,panels);
+        preparationPanels[1] = addInlineAction(panels,"打开 SnowLuma 面板",() -> showPanel("snowluma"));
+        steps.addItem(ShellIcons.CONNECT,"打开官方面板","账号、模型与业务配置",panels);
         return steps;
     }
 
@@ -342,16 +413,16 @@ public final class MainActivity extends Activity {
         LinearLayout device = ShellCards.column(this,16);
         dialogCopy(device,"查看手机、共享环境和两个组件的完整运行状态。",12,MUTED,0,10);
         addInlineAction(device,"查看设备状态",this::showDeviceStatus);
-        features.addItem("◎","设备状态","手机与组件运行详情",BLUE,device);
+        features.addItem(ShellIcons.DEVICE,"设备状态","手机与组件运行详情",device);
         LinearLayout battery = ShellCards.column(this,16);
         dialogCopy(battery,"检查系统电池优化，调整应用的后台运行权限。",12,MUTED,0,10);
         addInlineAction(battery,"后台与电池设置",this::batterySettings);
-        features.addItem("▢","后台与电池","减少后台运行中断",ShellTheme.TEAL,battery);
+        features.addItem(ShellIcons.BATTERY,"后台与电池","减少后台运行中断",battery);
         LinearLayout logs = ShellCards.column(this,16);
-        dialogCopy(logs,"查看系统依赖安装记录和 NapCat 终端日志。",12,MUTED,0,10);
+        dialogCopy(logs,"查看系统依赖安装记录和 SnowLuma 终端日志。",12,MUTED,0,10);
         addInlineAction(logs,"环境安装日志",() -> showLog("environment"));
-        addInlineAction(logs,"NapCat 日志",() -> showLog("napcat"));
-        features.addItem("≡","安装与运行日志","排查安装失败与连接问题",BLUE,logs);
+        addInlineAction(logs,"SnowLuma 日志",() -> showLog("snowluma"));
+        features.addItem(ShellIcons.LOG,"安装与运行日志","排查安装失败与连接问题",logs);
         return features;
     }
 
@@ -365,116 +436,60 @@ public final class MainActivity extends Activity {
     private void addComponent(LinearLayout parent,String id,String name,int index) {
         FrameLayout component=card(parent,index);
         LinearLayout front=(LinearLayout) component.getChildAt(0);
-        if (index == 0) {
-            TextView kicker=ShellCards.text(this,"01   /   KIRAAI CORE",10,ShellTheme.ACCENT);
-            kicker.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-            LinearLayout.LayoutParams kp=new LinearLayout.LayoutParams(-1,-2); kp.bottomMargin=dp(16);
-            front.addView(kicker,kp);
-        } else {
-            LinearLayout band=new LinearLayout(this); band.setGravity(Gravity.CENTER_VERTICAL);
-            TextView kicker=ShellCards.text(this,"02   /   BRIDGE SERVICE",10,ShellTheme.TEAL);
-            kicker.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-            band.addView(kicker,new LinearLayout.LayoutParams(0,-2,1));
-            TextView edition=ShellCards.text(this,"FORK 版",10,ShellTheme.TEAL);
-            edition.setPadding(dp(10),dp(5),dp(10),dp(5));
-            edition.setBackground(ShellTheme.surface(this,ShellTheme.LILAC_SOFT,12,Color.TRANSPARENT));
-            band.addView(edition);
-            LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(-1,-2); bp.bottomMargin=dp(18);
-            front.addView(band,bp);
-        }
         LinearLayout heading=new LinearLayout(this); heading.setGravity(Gravity.CENTER_VERTICAL);
-        heading.addView(ShellIcons.view(this,index==0?ShellIcons.CORE:ShellIcons.BRIDGE),new LinearLayout.LayoutParams(dp(56),dp(56)));
-        TextView nameLabel=ShellCards.text(this,name,index==0 ? 22 : 19,INK); nameLabel.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        LinearLayout.LayoutParams np=new LinearLayout.LayoutParams(0,-2,1); np.leftMargin=dp(12); heading.addView(nameLabel,np);
+        heading.addView(ShellIcons.view(this,index==0?ShellIcons.CORE:ShellIcons.BRIDGE),new LinearLayout.LayoutParams(dp(38),dp(38)));
+        TextView nameLabel=ShellCards.text(this,name,17,INK); nameLabel.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        LinearLayout.LayoutParams np=new LinearLayout.LayoutParams(0,-2,1); np.leftMargin=dp(8); heading.addView(nameLabel,np);
         componentBadge[index]=ShellCards.text(this,"",10,MUTED); componentBadge[index].setPadding(dp(9),dp(6),dp(9),dp(6)); heading.addView(componentBadge[index]);
         front.addView(heading);
-        if (index==1) {
-            // 原 NapNeko/NapCatQQ 已删库：安装和更新改用社区 fork，卡片正面就把来源讲完整，不用点进弹窗才知道。
-            front.addView(forkNotice(),forkNoticeParams());
-        }
         componentStatus[index]=label(front,"尚未启动",12); componentStatus[index].setTextColor(MUTED);
-        componentStatus[index].setLineSpacing(dp(4),1);
-        componentStatus[index].setLines(3); componentStatus[index].setEllipsize(android.text.TextUtils.TruncateAt.END);
-        componentStatus[index].setPadding(index==0 ? 0 : dp(13),dp(13),index==0 ? 0 : dp(13),dp(16));
-        componentStatus[index].getLayoutParams().height=stableTextHeight(componentStatus[index],3);
-        if (index==1) {
-            componentStatus[index].setBackground(ShellTheme.surface(this,ShellTheme.LILAC_SOFT,16,Color.TRANSPARENT));
-            // 说明面板与上方图标、下方操作条各留一道间隙，三块淡紫不再贴在一起。
-            LinearLayout.LayoutParams sp=(LinearLayout.LayoutParams)componentStatus[index].getLayoutParams(); sp.topMargin=dp(10); sp.bottomMargin=dp(8);
-        }
+        componentStatus[index].setMaxLines(3);
+        componentStatus[index].setEllipsize(android.text.TextUtils.TruncateAt.END);
+        componentStatus[index].setPadding(dp(4),dp(6),dp(4),dp(10));
         LinearLayout actions=new LinearLayout(this);
-        actions.setPadding(dp(5),dp(5),dp(5),dp(5));
-        actions.setBackground(ShellTheme.surface(this,index==0 ? ShellTheme.ROSE_SOFT : ShellTheme.LILAC_SOFT,17,Color.TRANSPARENT));
-        componentStart[index]=addToolbar(actions,"启动",view -> startComponent(id));
-        if (index==1) componentStart[index].setMaxLines(2);
+        actions.setBackground(ShellTheme.surface(this,index==0 ? ShellTheme.CORAL_SOFT : ShellTheme.SKY_SOFT,13,Color.TRANSPARENT));
+        componentStart[index]=addToolbar(actions,"启动",view -> invoke(id,"start"));
         componentStop[index]=addToolbar(actions,"停止",view -> invoke(id,"stop"));
         componentRestart[index]=addToolbar(actions,"重启",view -> invoke(id,"restart"));
         front.addView(actions,new LinearLayout.LayoutParams(-1,-2));
         panelButtons[index]=button("打开 "+name+" 面板  ↗",view -> showPanel(id));
-        if (index==0) ShellTheme.button(panelButtons[index],ShellTheme.ACCENT,true);
-        LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(-1,dp(48)); pp.topMargin=dp(10); front.addView(panelButtons[index],pp);
+        ShellTheme.button(panelButtons[index],index==0 ? ShellTheme.CORAL_INK : ShellTheme.SKY_INK,true);
+        LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(-1,-2);
+        pp.topMargin=dp(8);
+        front.addView(panelButtons[index],pp);
+        LinearLayout links=new LinearLayout(this);
+        if (index == 1) qqScreen=addToolbar(links,"QQ 画面",view -> showQqScreen());
+        addToolbar(links,"组件维护  ↻",view -> flipComponentCard(component));
+        front.addView(links,new LinearLayout.LayoutParams(-1,-2));
 
-        Button showMaintenance=button("组件维护  ↻",view -> flipComponentCard(component));
-        LinearLayout.LayoutParams maintenanceParams=new LinearLayout.LayoutParams(-1,dp(44)); maintenanceParams.topMargin=dp(8);
-        front.addView(showMaintenance,maintenanceParams);
         LinearLayout back=(LinearLayout) component.getChildAt(1);
-        TextView backKicker=ShellCards.text(this,index==0 ? "KIRAAI CORE · 维护卡" : "NAPCAT · 维护卡",10,index==0 ? ShellTheme.ACCENT : ShellTheme.TEAL);
-        backKicker.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        back.addView(backKicker,new LinearLayout.LayoutParams(-1,-2));
-        TextView backTitle=ShellCards.text(this,index==0 ? "核心服务" : "桥接服务",24,INK);
+        LinearLayout backHeader=new LinearLayout(this);
+        backHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView backTitle=ShellCards.text(this,name+" 维护",15,INK);
         backTitle.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        LinearLayout.LayoutParams backTitleParams=new LinearLayout.LayoutParams(-1,-2); backTitleParams.topMargin=dp(18); back.addView(backTitle,backTitleParams);
-        TextView backCopy=ShellCards.text(this,index==0
-            ? "管理 KiraAI 的运行状态、官方面板和访问令牌。"
-            : "按需安装本机 NapCat，或在 KiraAI 官方面板配置远程连接。",13,MUTED);
-        backCopy.setLineSpacing(dp(4),1f);
-        LinearLayout.LayoutParams backCopyParams=new LinearLayout.LayoutParams(-1,-2); backCopyParams.topMargin=dp(10); back.addView(backCopy,backCopyParams);
+        backTitle.setPadding(dp(6),0,0,0);
+        backHeader.addView(backTitle,new LinearLayout.LayoutParams(0,-2,1));
+        Button returnButton=textAction("返回运行控制  ↻",view -> flipComponentCard(component));
+        backHeader.addView(returnButton,new LinearLayout.LayoutParams(0,-2,1));
+        back.addView(backHeader);
         if (index==0) {
-            addInlineAction(back,"查看完整状态",this::showDeviceStatus);
-            addInlineAction(back,"KiraAI 首次默认令牌",() -> showInitialToken("kira"));
-            addInlineAction(back,"KiraAI 备份管理",() -> backups.show());
+            addCardAction(back,"查看完整状态",this::showDeviceStatus);
+            addCardAction(back,"KiraAI 首次默认令牌",() -> showInitialToken("kira"));
+            addCardAction(back,"KiraAI 备份管理",() -> backups.show());
         } else {
-            addInlineAction(back,"使用远程 NapCat",this::showRemoteNapcat);
-            addInlineAction(back,"NapCat 日志",() -> showLog("napcat"));
-            addInlineAction(back,"更新 NapCat",this::confirmNapcatUpdate);
+            addCardAction(back,"SnowLuma 初始密码",() -> showInitialToken("snowluma"));
+            addCardAction(back,"使用远程 SnowLuma",this::showRemoteSnowLuma);
+            addCardAction(back,"SnowLuma 日志",() -> showLog("snowluma"));
+            repairBridge = addCardAction(back,"修复 SnowLuma",this::confirmSnowLumaUpdate);
         }
-        addInlineAction(back,"返回运行控制  ↻",() -> flipComponentCard(component));
     }
 
-    /** NapCat 来源说明：白底细边框，和下方淡紫状态框区分开。 */
-    private LinearLayout forkNotice() {
-        LinearLayout box=ShellCards.column(this,0);
-        box.setPadding(dp(13),dp(11),dp(13),dp(12));
-        box.setBackground(ShellTheme.surface(this,ShellTheme.SURFACE,16,ShellTheme.LINE));
-        TextView title=ShellCards.text(this,"这是 fork 版本，不是原版仓库",12,ShellTheme.TEAL);
-        title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-        box.addView(title,new LinearLayout.LayoutParams(-1,-2));
-        String[][] rows={
-            {"原仓库","NapNeko/NapCatQQ 已删库，发布版本和官方安装脚本都无法再下载。"},
-            {"NapCat","改用 xxynet/NapCatQQ 的 fork，首次安装固定 v4.9.43。"},
-            {"安装脚本","改用 xiwangly2/NapCat-Installer 的 fork，固定到与原版相同的提交。"},
-            {"校验","每个下载文件都按固定的大小和 SHA-256 校验，不一致就停止安装。"}};
-        for (String[] row : rows) {
-            LinearLayout line=new LinearLayout(this);
-            TextView key=ShellCards.text(this,row[0],11,INK);
-            key.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
-            line.addView(key,new LinearLayout.LayoutParams(dp(58),-2));
-            TextView value=ShellCards.text(this,row[1],11,MUTED); value.setLineSpacing(dp(2),1);
-            line.addView(value,new LinearLayout.LayoutParams(0,-2,1));
-            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2); lp.topMargin=dp(7);
-            box.addView(line,lp);
-        }
-        return box;
-    }
-
-    private LinearLayout.LayoutParams forkNoticeParams() {
-        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2); params.topMargin=dp(12);
-        return params;
-    }
-
-    /** 按当前字体缩放预留行高，避免中英文字体回退和长短文案改变卡片尺寸。 */
-    private int stableTextHeight(TextView view,int lines) {
-        return (int)Math.ceil(view.getTextSize()*1.65f)*lines+view.getPaddingTop()+view.getPaddingBottom();
+    private TextView progressLine() {
+        TextView line=ShellCards.text(this,"",11,MUTED);
+        line.setSingleLine(true);
+        line.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        progressSection.addView(line,new LinearLayout.LayoutParams(-1,-2));
+        return line;
     }
 
     private TextView label(LinearLayout parent,String text,int size) {
@@ -505,16 +520,17 @@ public final class MainActivity extends Activity {
     }
     private FrameLayout card(LinearLayout parent,int index) {
         FrameLayout card=flipFrame();
-        card.setBackground(ShellTheme.glass(this,26).tint(index==0 ? ShellTheme.BLOOM_ROSE : ShellTheme.BLOOM_LILAC));
+        card.setBackground(ShellTheme.glass(this,20).tint(index==0 ? ShellTheme.BLOOM_CORAL : ShellTheme.BLOOM_SKY));
         card.setClipToOutline(true);
-        ShellTheme.lift(card,8);
-        LinearLayout front=new LinearLayout(this); front.setOrientation(LinearLayout.VERTICAL); front.setPadding(dp(19),dp(19),dp(19),dp(19));
-        LinearLayout back=new LinearLayout(this); back.setOrientation(LinearLayout.VERTICAL); back.setPadding(dp(19),dp(19),dp(19),dp(19));
+        ShellTheme.lift(card,4);
+        LinearLayout front=new LinearLayout(this); front.setOrientation(LinearLayout.VERTICAL); front.setPadding(dp(14),dp(12),dp(14),dp(4));
+        LinearLayout back=new LinearLayout(this); back.setOrientation(LinearLayout.VERTICAL); back.setPadding(dp(14),dp(12),dp(14),dp(4));
         back.setVisibility(View.INVISIBLE);
         // 卡片本身按圆角轮廓裁剪；两面不再按内边距裁剪，按钮光晕可以铺进留白。
         front.setClipToPadding(false); front.setClipChildren(false); back.setClipToPadding(false); back.setClipChildren(false);
-        card.addView(front,new FrameLayout.LayoutParams(-1,-2)); card.addView(back,new FrameLayout.LayoutParams(-1,-2));
-        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.bottomMargin=dp(14); parent.addView(card,p); componentCards.add(card); return card;
+        card.addView(front,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER_VERTICAL));
+        card.addView(back,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER_VERTICAL));
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.bottomMargin=dp(10); parent.addView(card,p); componentCards.add(card); return card;
     }
 
     private FrameLayout flipFrame() {
@@ -552,9 +568,25 @@ public final class MainActivity extends Activity {
     }
 
     private void styleButton(Button button,boolean primary) { ShellTheme.button(button,BLUE,primary); }
+    private Button textAction(String title, View.OnClickListener action) {
+        Button button=new Button(this);
+        button.setText(title);
+        button.setOnClickListener(action);
+        ShellTheme.textButton(button);
+        return button;
+    }
+
     private Button addToolbar(LinearLayout parent,String title,View.OnClickListener action) {
-        Button button=button(title,action); button.setTextSize(12); button.setPadding(dp(4),0,dp(4),0);
-        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(48),1); if (parent.getChildCount()>0) p.leftMargin=dp(8); parent.addView(button,p); return button;
+        Button button=textAction(title,action);
+        parent.addView(button,new LinearLayout.LayoutParams(0,-2,1));
+        return button;
+    }
+
+    private Button addCardAction(LinearLayout parent,String label,Runnable action) {
+        Button button=textAction(label,view -> action.run());
+        button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        parent.addView(button,new LinearLayout.LayoutParams(-1,-2));
+        return button;
     }
 
     @SuppressWarnings("deprecation") private void configureWebView(int index) {
@@ -574,8 +606,12 @@ public final class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(panel, false);
         panel.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) {
-                if (local(Uri.parse(url))) {
-                    panelLoading[index]=false;workspace.documentFinished(index+1);
+                String current = view.getUrl();
+                if (url != null && current != null && sameOrigin(Uri.parse(url), Uri.parse(current))) {
+                    // A hash router can update the visible route before WebView delivers this callback.
+                    if (panelLoading[index] && sameOrigin(Uri.parse(url), Uri.parse(index == 0 ? PANEL : SNOWLUMA_PANEL))) {
+                        if (!completePanelLoad(index)) return;
+                    }
                     downloads.installHook();
                     if (index == 0) ShellWebTheme.install(view);
                 }
@@ -592,21 +628,18 @@ public final class MainActivity extends Activity {
                 return true;
             }
             @Override public void onReceivedError(WebView view, android.webkit.WebResourceRequest request, android.webkit.WebResourceError error) {
-                if (request.isForMainFrame() && local(request.getUrl())) {
-                    panelsLoaded[index] = false;panelLoading[index]=false;workspace.documentFailed(index+1);
-                    nextPanelAttempt[index] = android.os.SystemClock.elapsedRealtime() + 1500;
-                    if ((index == 0 ? "kira" : "napcat").equals(selectedPanel)) {
-                        showingEnvironment = true;
-                        syncWorkspace(true);
-                        detail.setText("组件正在启动或重启，面板就绪后会重试。");
-                    }
-                }
+                if (request.isForMainFrame() && local(request.getUrl())) panelFailed(index);
+            }
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                                      android.webkit.WebResourceResponse response) {
+                if (request.isForMainFrame() && local(request.getUrl()) && response.getStatusCode() >= 500)
+                    panelFailed(index);
             }
         });
         panel.setDownloadListener((url, userAgent, disposition, mime, size) -> downloads.request(url, disposition, mime));
         panel.setWebChromeClient(new WebChromeClient() {
             @Override public void onProgressChanged(WebView view,int progress) {
-                if(panelLoading[index]) workspace.documentProgress(index+1,progress);
+                if (pendingPanel == index) workspace.documentProgress(progress);
             }
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (!local(Uri.parse(view.getUrl() == null ? "" : view.getUrl()))) return false;
@@ -645,71 +678,80 @@ public final class MainActivity extends Activity {
     }
 
     private void render() {
-        if(navigationQueued)return;
-        JSONObject value = RuntimeStatus.read(this);
-        boolean live = RuntimeStatus.alive(this, value);
-        renderStatus(value,live);
+        RuntimeStatus.Snapshot current = monitor.current();
+        renderStatus(current.status, current.live);
     }
 
     private void renderStatus(JSONObject value,boolean live) {
         String state=value.optString("state","stopped");
-        title.setText(RuntimeStatus.title(value));
-        String message = value.isNull("detail") ? "点击启动，准备手机上的 Linux 与官方组件。" : value.optString("detail");
-        detail.setText(message);
+        boolean stopping = "stopping".equals(state);
+        updateText(title, RuntimeStatus.title(value));
+        String message = live ? "在下方管理本机组件。" : "启动后将准备 Linux 和官方组件。";
+        updateText(detail, value.isNull("detail") ? message : value.optString("detail"));
         int percent = RuntimeStatus.percent(value, "progress");
-        boolean preparing = live && RuntimeStatus.preparing(value) && !"stopping".equals(state);
-        overallText.setText(preparing ? (percent < 0 ? "正在准备环境" : "环境准备 · " + percent + "%")
+        boolean preparing = live && !stopping && RuntimeStatus.preparing(value);
+        updateText(overallText, preparing ? (percent < 0 ? "正在准备环境" : "环境准备 · " + percent + "%")
             : live ? "共享环境已就绪" : "环境未运行");
-        overallBar.setIndeterminate(preparing && percent < 0);
-        overallBar.setProgress(preparing ? Math.max(0,percent) : live ? 100 : 0,true);
+        showProgress(overallBar, preparing ? percent : live ? 100 : 0);
         RuntimeStatus.Transfer transfer = RuntimeStatus.Transfer.from(value);
         boolean transferring = live && transfer.active;
-        transferBar.setVisibility(transferring ? View.VISIBLE : View.INVISIBLE);
-        transferText.setText(preparing ? "等待下一项依赖任务…"
-            : live ? "依赖准备已完成，可打开就绪的组件面板。" : "启动后显示系统依赖下载与安装进度。");
-        transferDetail.setText("");
-        if (transferring) {
+        progressSection.setVisibility(preparing || transferring ? View.VISIBLE : View.GONE);
+        if (!transferring) {
+            updateText(transferText, "等待下一项依赖任务…");
+            updateText(transferDetail, "");
+        } else {
             String[] lines=transfer.text.split("\n",2);
-            transferText.setText(lines[0]);
-            transferDetail.setText(lines.length>1 ? lines[1] : transfer.percent>=0 ? transfer.percent+"%" : "正在处理当前任务…");
-            transferBar.setIndeterminate(transfer.percent < 0);
-            if (transfer.percent >= 0) transferBar.setProgress(transfer.percent,true);
+            updateText(transferText, lines[0]);
+            updateText(transferDetail, lines.length>1 ? lines[1] : transfer.percent>=0 ? transfer.percent+"%" : "正在处理当前任务…");
+            showProgress(transferBar, transfer.percent);
         }
-        toggle.setText(live ? "停止全部" : "启动全部");
-        toggle.setEnabled(!"stopping".equals(state));
-        prepareStart.setEnabled(!live && !"stopping".equals(state));
+        transferBar.setVisibility(transferring ? View.VISIBLE : View.INVISIBLE);
+        updateText(toggle, live ? "停止全部" : "启动全部");
+        boolean snowlumaInstalled = snowlumaInstalled(value);
+        boolean canStart = canStartSelected(snowlumaInstalled);
+        toggle.setEnabled(!stopping && (live || canStart));
+        prepareStart.setEnabled(!live && !stopping && canStart);
+        repairBridge.setEnabled(snowlumaInstalled && RuntimeStatus.canMaintainSnowLuma(value));
         int readyCount = 0;
         int selectedCount = 0;
-        boolean napcatInstalled = napcatInstalled(value);
         boolean selectedAvailable = false;
         for (int index = 0; index < 2; index++) {
-            String name = index == 0 ? "kira" : "napcat";
+            String name = index == 0 ? "kira" : "snowluma";
             JSONObject component = RuntimeStatus.component(value, name);
             String phase = component.optString("state", "stopped");
             boolean ready = live && "ready".equals(phase);
             boolean selected = selectedComponents.contains(name);
             if (selected) selectedCount++;
-            if (!ready) panelsLoaded[index] = false;
             if (ready) readyCount++;
             String health = ready ? RuntimeStatus.panelHealth(this, component) : "unknown";
             panelHealth[index] = health;
-            boolean available = RuntimeStatus.panelAvailable(this, component, live);
-            if (name.equals(selectedPanel)) selectedAvailable = available;
+            boolean available = RuntimeStatus.panelAvailable(component, ready, health);
+            // 后台重启可能完整落在两次刷新之间，不能只根据 ready 判断缓存是否有效。
+            boolean sameRun = matchesPanelRun(index, component);
+            if (name.equals(selectedPanel)) selectedAvailable = ready && sameRun;
+            if (!ready || !sameRun) invalidatePanel(index);
+            if (pendingPanel == index && !available) finishPending(false);
             boolean installing = index == 1 && live && component.optBoolean("installing");
-            boolean installFailed = index == 1 && component.optBoolean("install_failed");
-            String lifecycle = installing ? "安装中" : installFailed ? "安装失败" : index == 1 && !napcatInstalled
-                && "stopped".equals(phase) ? "未安装" : RuntimeStatus.phase(phase);
+            if (index == 1) qqScreen.setEnabled(available);
+            String lifecycle = index == 1 ? RuntimeStatus.snowlumaPhase(component, snowlumaInstalled)
+                                          : RuntimeStatus.phase(phase);
             String panelLabel = RuntimeStatus.panelHealthLabel(health);
-            componentBadge[index].setText(ready ? panelLabel : lifecycle);
-            componentBadge[index].setContentDescription(ready ? lifecycle + "，" + panelLabel : null);
-            environmentComponents[index].setText(ready && !available ? panelLabel : lifecycle);
+            updateText(componentBadge[index], ready ? panelLabel : lifecycle);
+            String description = ready ? lifecycle + "，" + panelLabel : null;
+            if (!android.text.TextUtils.equals(componentBadge[index].getContentDescription(), description))
+                componentBadge[index].setContentDescription(description);
+            updateText(environmentComponents[index], ready && !available ? panelLabel : lifecycle);
             boolean failed = "error".equals(phase);
             boolean warning = failed || (ready && !available);
             boolean observed = ready && "reachable".equals(health);
-            componentBadge[index].setTextColor(observed ? BLUE : warning ? ShellTheme.ACCENT : MUTED);
-            componentBadge[index].setBackground(surface(observed ? ShellTheme.ROSE_SOFT : warning ? 0xFFF7E5EC : ShellTheme.SOFT,
-                observed ? ShellTheme.ROSE_SOFT : warning ? 0xFFF3DCE7 : ShellTheme.SOFT, 12, Color.WHITE));
-            String text = index == 0 ? "AI 会话与插件" : napcatInstalled ? "本机 NapCat" : "本机可选 · 也支持远程";
+            int badgeStyle = observed ? 1 : warning ? 2 : 0;
+            if (badgeStyles[index] != badgeStyle) {
+                badgeStyles[index] = badgeStyle;
+                componentBadge[index].setTextColor(observed ? ShellTheme.MINT_INK : warning ? ShellTheme.APRICOT_INK : MUTED);
+                int badgeFill = observed ? ShellTheme.MINT_SOFT : warning ? ShellTheme.APRICOT_SOFT : ShellTheme.SOFT;
+                componentBadge[index].setBackground(ShellTheme.surface(this,badgeFill,10,Color.TRANSPARENT));
+            }
+            String text = index == 0 ? "AI 会话与插件" : snowlumaInstalled ? "本机 · OneBot v11" : "本机可选 · 也支持远程";
             text += selected ? " · 已选择" : " · 未选择";
             String version = component.isNull("version") ? "" : component.optString("version");
             if (!version.isEmpty()) text = version + "  ·  " + text;
@@ -719,33 +761,54 @@ public final class MainActivity extends Activity {
             if (!error.isEmpty() && !error.equals(componentDetail)) text += "\n" + error;
             String backup = component.isNull("backup") ? "" : component.optString("backup");
             if (!backup.isEmpty()) text += "\n最近备份：" + new File(backup).getName();
-            componentStatus[index].setText(text);
+            updateText(componentStatus[index], text);
             boolean active = live && RuntimeStatus.active(component);
+            if (hudChoice.isSelected())
+                hud.updateService(index, lifecycle, active, warning, ready ? health : null);
             boolean changing = active && !"ready".equals(phase) && !"running".equals(phase);
-            componentStart[index].setText(index == 1 && !napcatInstalled ? "安装本机 NapCat" : "启动");
+            updateText(componentStart[index], index == 1 && !snowlumaInstalled ? "本机安装" : "启动");
             componentStart[index].setEnabled(!active && !"stopping".equals(state));
-            componentStop[index].setText(active ? "停止" : "取消选择");
+            String stopLabel = !active ? "取消选择" : installing ? "取消安装" : switch (phase) {
+                case "updating" -> "取消修复";
+                case "uninstalling" -> "取消卸载";
+                default -> "停止";
+            };
+            updateText(componentStop[index], stopLabel);
             componentStop[index].setEnabled((active || selected) && !"stopping".equals(phase) && !"stopping".equals(state));
             componentRestart[index].setEnabled(active && !changing && !"stopping".equals(state));
             setPanelButtonStatus(panelButtons[index], ready, available, panelLabel);
             setPanelButtonStatus(preparationPanels[index], ready, available, panelLabel);
             navigation.setPanelStatus(index + 1, ready, available, health);
         }
-        workspaceState.setText("已选择 " + selectedCount + " · 就绪 " + readyCount);
+        updateText(workspaceState, "已选择 " + selectedCount + " · 就绪 " + readyCount);
+        if (hudChoice.isSelected()) {
+            boolean showDetail = preparing || stopping || "error".equals(state);
+            hud.refresh(live, showDetail ? detail.getText() : null,
+                preparing ? percent : -1, transferring, transfer);
+        }
         String indicator=RuntimeStatus.shellState(value,live);
-        localIndicator.setText("● " + indicator);
-        int indicatorColor="运行中".equals(indicator) ? BLUE : preparing ? ShellTheme.TEAL : ShellTheme.MUTED;
-        localIndicator.setTextColor(indicatorColor);
-        localIndicator.setBackground(ShellTheme.surface(this,ShellTheme.tint(indicatorColor),18,0xFFFFFFFF));
-        drawer.setRuntimeStatus(value,live);
-        int selectedIndex = "napcat".equals(selectedPanel) ? 1 : 0;
-        if (selectedAvailable && !panelsLoaded[selectedIndex] && android.os.SystemClock.elapsedRealtime() >= nextPanelAttempt[selectedIndex]) {
-            panelsLoaded[selectedIndex] = true;panelLoading[selectedIndex]=true;
-            workspace.beginNavigation(selectedIndex+1,true);
-            panelViews[selectedIndex].loadUrl(selectedIndex == 1 ? NAPCAT_PANEL : PANEL);
-            showingEnvironment = false;
+        updateText(localIndicator, "● " + indicator);
+        int indicatorColor="运行中".equals(indicator) ? ShellTheme.MINT_INK : preparing ? ShellTheme.SKY_INK : ShellTheme.MUTED;
+        if (localIndicator.getCurrentTextColor() != indicatorColor) {
+            localIndicator.setTextColor(indicatorColor);
+            localIndicator.setBackground(ShellTheme.surface(this,ShellTheme.tint(indicatorColor),18,0xFFFFFFFF));
+        }
+        if (drawer.isOpen()) drawer.setRuntimeStatus(value,live);
+        if (!showingEnvironment && !selectedAvailable) {
+            selectedPanel = null;
+            showingEnvironment = true;
         }
         syncWorkspace(true);
+    }
+
+    private static void updateText(TextView label, String text) {
+        if (!android.text.TextUtils.equals(label.getText(), text)) label.setText(text);
+    }
+
+    private static void showProgress(ProgressBar bar, int percent) {
+        boolean animate = bar.isShown() && !bar.isIndeterminate() && percent > bar.getProgress();
+        bar.setIndeterminate(percent < 0);
+        if (percent >= 0 && bar.getProgress() != percent) bar.setProgress(percent, animate);
     }
 
     private void setPanelButtonStatus(Button button, boolean ready, boolean available, String panelLabel) {
@@ -755,17 +818,17 @@ public final class MainActivity extends Activity {
     }
 
     private void syncWorkspace(boolean animate) {
-        int index = showingEnvironment ? 0 : "napcat".equals(selectedPanel) ? 2 : 1;
+        int index = showingEnvironment ? 0 : "snowluma".equals(selectedPanel) ? 2 : 1;
         web = panelViews[index == 2 ? 1 : 0];
         setCompactChrome(index != 0);
         workspace.showPage(index, animate);
-        navigation.select(index, animate);
+        navigation.select(pendingPanel < 0 ? index : pendingPanel + 1, animate);
         updateNight(animate);
     }
 
-    /** 只在显示 KiraAI 面板且面板是夜间时变深；首页和 NapCat 面板保持日间。 */
+    /** 只在显示 KiraAI 面板且面板是夜间时变深；首页和 SnowLuma 面板保持日间。 */
     private void updateNight(boolean animate) {
-        float target = panelDark && !showingEnvironment && !"napcat".equals(selectedPanel) ? 1f : 0f;
+        float target = panelDark && !showingEnvironment && !"snowluma".equals(selectedPanel) ? 1f : 0f;
         // 状态刷新会反复调用这里；已在朝同一方向渐变时不打断。
         if (nightAnimator != null && nightTarget == target) return;
         nightTarget = target;
@@ -794,6 +857,7 @@ public final class MainActivity extends Activity {
         brand.setTextColor(ShellTheme.blend(INK, ShellTheme.NIGHT_INK, value));
         caption.setTextColor(ShellTheme.blend(MUTED, ShellTheme.NIGHT_MUTED, value));
         navigation.setNight(value);
+        workspace.setNight(value);
         // 系统栏图标在渐变过半时换色，避免浅底浅字或深底深字。
         if ((value >= .5f) != wasDark) lightSystemBars(value < .5f);
     }
@@ -825,25 +889,30 @@ public final class MainActivity extends Activity {
     }
 
     private void setCompactChrome(boolean compact) {
-        brand.setText(compact && "napcat".equals(selectedPanel) ? "NapCat" : "KiraAI");
-        String health = panelHealth["napcat".equals(selectedPanel) ? 1 : 0];
+        updateText(brand, compact && "snowluma".equals(selectedPanel) ? "SnowLuma" : "KiraAI");
+        String health = panelHealth["snowluma".equals(selectedPanel) ? 1 : 0];
         boolean blocked = compact && ("unreachable".equals(health) || "expired".equals(health));
         String captionText = blocked ? RuntimeStatus.panelHealthLabel(health) + " · 暂停刷新" : "本机组件管理";
         if (!captionText.contentEquals(caption.getText())) caption.setText(captionText);
-        int captionVisibility = !compact || blocked ? View.VISIBLE : View.GONE;
+        int captionVisibility = (!compact && !hudChoice.isSelected()) || blocked ? View.VISIBLE : View.GONE;
         if (caption.getVisibility() != captionVisibility) caption.setVisibility(captionVisibility);
         if (compactChrome == compact) return;
         compactChrome = compact;
-        localIndicator.setVisibility(compact ? View.GONE : View.VISIBLE);
+        localIndicator.setVisibility(compact || hudChoice.isSelected() ? View.GONE : View.VISIBLE);
+        stylePicker.setVisibility(compact ? View.GONE : View.VISIBLE);
         header.setPadding(dp(compact ? 12 : 20), dp(compact ? 3 : 8), dp(compact ? 12 : 20), dp(compact ? 3 : 4));
         LinearLayout.LayoutParams menuParams = (LinearLayout.LayoutParams) menuButton.getLayoutParams();
         menuParams.width = dp(44); menuParams.height = dp(44); menuButton.setLayoutParams(menuParams);
         menuButton.setTextSize(compact ? 20 : 22);
-        brand.setTextSize(compact ? 16 : 16);
         brand.setPadding(0, 0, 0, 0);
-        dock.setPadding(dp(compact ? 10 : 22), dp(compact ? 3 : 8), dp(compact ? 10 : 22), dp(compact ? 3 : 13));
-        LinearLayout.LayoutParams navParams = (LinearLayout.LayoutParams) navigation.getLayoutParams();
-        navParams.height = dp(compact ? 52 : 64); navigation.setLayoutParams(navParams);
+        dock.setPadding(dp(compact ? 10 : 20), dp(compact ? 3 : 8), dp(compact ? 10 : 20), dp(compact ? 3 : 12));
+        setDockHeight(compact);
+    }
+
+    private void setDockHeight(boolean compact) {
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) navigation.getLayoutParams();
+        params.height = dp(compact ? 52 : hudChoice.isSelected() ? 58 : 68);
+        navigation.setLayoutParams(params);
         navigation.setCompact(compact);
     }
 
@@ -862,21 +931,24 @@ public final class MainActivity extends Activity {
             preferences.edit().putBoolean("manually_stopped", true).apply();
             try { startService(new Intent(this, HostService.class).setAction(HostService.STOP)); }
             catch (RuntimeException error) { toast("无法提交停止操作，请重试"); }
-            showingEnvironment = true;
-        } else { panelsLoaded[0] = false; panelsLoaded[1] = false; startRuntime(); }
+            showEnvironment();
+        } else {
+            invalidatePanel(0);
+            invalidatePanel(1);
+            startRuntime();
+        }
     }
 
-    private boolean napcatInstalled(JSONObject value) {
-        return RuntimeStatus.component(value, "napcat").optBoolean("installed", legacyNapcatInstalled);
+    private boolean snowlumaInstalled(JSONObject value) {
+        return RuntimeStatus.snowlumaInstalled(this, value);
     }
 
     private boolean canStartSelected(JSONObject value) {
-        return selectedComponents.contains("kira") || (selectedComponents.contains("napcat") && napcatInstalled(value));
+        return canStartSelected(snowlumaInstalled(value));
     }
 
-    private void startComponent(String component) {
-        if ("napcat".equals(component) && !napcatInstalled(RuntimeStatus.read(this))) confirmNapcatInstall();
-        else invoke(component, "start");
+    private boolean canStartSelected(boolean installed) {
+        return selectedComponents.contains("kira") || (selectedComponents.contains("snowluma") && installed);
     }
 
     private void resumeAutomaticStart() {
@@ -887,20 +959,19 @@ public final class MainActivity extends Activity {
     private void invoke(String component, String action) {
         boolean stop = "stop".equals(action);
         boolean start = "start".equals(action) || "restart".equals(action) || "install".equals(action);
-        if ("napcat".equals(component) && ("update".equals(action) || "start".equals(action) || "restart".equals(action))
-                && !napcatInstalled(RuntimeStatus.read(this))) {
-            toast("请先安装本机 NapCat");
+        if ("snowluma".equals(component) && ("start".equals(action) || "restart".equals(action))
+                && !snowlumaInstalled(RuntimeStatus.read(this))) {
+            confirmSnowLumaInstall();
             return;
         }
+        if ("update".equals(action) && !allowSnowLumaMaintenance(true)) return;
         if (start || stop) {
             try { selectedComponents = ComponentSelection.persist(this, component, start); }
             catch (IOException failure) {
                 toast("无法保存组件选择，请检查存储后重试");
                 return;
             }
-            int index = "napcat".equals(component) ? 1 : 0;
-            panelsLoaded[index] = false;
-            nextPanelAttempt[index] = 0;
+            invalidatePanel("snowluma".equals(component) ? 1 : 0);
             if (start) resumeAutomaticStart();
         }
         sendComponentCommand(component, action);
@@ -927,28 +998,77 @@ public final class MainActivity extends Activity {
     }
 
     private void showEnvironment() {
-        selectedPanel=null;showingEnvironment=true;
-        queueNavigation(0,false,this::render);
+        finishPending(false);
+        selectedPanel = null;
+        showingEnvironment = true;
+        syncWorkspace(true);
     }
 
-    private void queueNavigation(int target,boolean loading,Runnable action) {
-        int generation=++navigationGeneration;navigationQueued=true;
-        workspace.beginNavigation(target,loading);
-        // 先给进度条一个绘制帧，再执行 WebView 加载，避免点击后几秒没有可见反馈。
-        workspace.postOnAnimation(()->workspace.post(()->{
-            if(generation!=navigationGeneration||isFinishing()||isDestroyed())return;
-            navigationQueued=false;action.run();
-        }));
+    private void selectPanel(int index) {
+        selectedPanel = index == 0 ? "kira" : "snowluma";
+        showingEnvironment = false;
+        syncWorkspace(true);
+    }
+
+    private void finishPending(boolean success) {
+        handler.removeCallbacks(loadTimeout);
+        pendingPanel = -1;
+        if (success) workspace.documentFinished();
+        else workspace.cancelLoading();
+    }
+
+    private void panelFailed(int index) {
+        panelsLoaded[index] = false;
+        panelLoading[index] = false;
+        boolean visible = !showingEnvironment && web == panelViews[index];
+        if (pendingPanel != index && !visible) return;
+        if (pendingPanel == index) finishPending(false);
+        if (visible) {
+            selectedPanel = null;
+            showingEnvironment = true;
+        }
+        syncWorkspace(true);
+        toast("面板加载失败，请重试");
     }
 
     private void refreshPanel(String component) {
         queuePanelAction(component, true);
     }
 
-    private boolean allowPanelAction(JSONObject value, boolean live, String name) {
-        JSONObject component = RuntimeStatus.component(value, name);
+    private boolean completePanelLoad(int index) {
+        panelLoading[index] = false;
+        // 页面回调可能早于下一次定时刷新，展示前再核对一次运行实例。
+        RuntimeStatus.Snapshot current = monitor.current();
+        JSONObject component = RuntimeStatus.component(current.status, index == 0 ? "kira" : "snowluma");
+        if (!matchesPanelRun(index, component) || !RuntimeStatus.panelAvailable(this, component, current.live)) {
+            renderStatus(current.status, current.live);
+            return false;
+        }
+        panelsLoaded[index] = true;
+        if (pendingPanel == index) {
+            finishPending(true);
+            selectPanel(index);
+        }
+        return true;
+    }
+
+    private boolean matchesPanelRun(int index, JSONObject component) {
+        return panelRunIds[index] == null || panelRunIds[index].equals(component.optString("run_id", ""));
+    }
+
+    private void invalidatePanel(int index) {
+        if (pendingPanel == index) finishPending(false);
+        panelsLoaded[index] = false;
+        panelRunIds[index] = null;
+        if (panelLoading[index]) {
+            panelLoading[index] = false;
+            panelViews[index].stopLoading();
+        }
+    }
+
+    private boolean allowPanelAction(JSONObject component, boolean live, String name) {
         if (RuntimeStatus.panelAvailable(this, component, live)) return true;
-        String label = "napcat".equals(name) ? "NapCat" : "KiraAI";
+        String label = "snowluma".equals(name) ? "SnowLuma" : "KiraAI";
         if (live && "ready".equals(component.optString("state"))) {
             toast(label + " · " + RuntimeStatus.panelHealthLabel(RuntimeStatus.panelHealth(this, component)));
         } else {
@@ -958,45 +1078,48 @@ public final class MainActivity extends Activity {
     }
 
     private void queuePanelAction(String component, boolean reload) {
-        JSONObject currentStatus = RuntimeStatus.read(this);
-        if (!allowPanelAction(currentStatus, RuntimeStatus.alive(this, currentStatus), component)) return;
-        int index = "napcat".equals(component) ? 1 : 0;
-        queueNavigation(index + 1, reload || !panelsLoaded[index] || panelLoading[index], () -> {
-            JSONObject value = RuntimeStatus.read(this);
-            boolean live = RuntimeStatus.alive(this, value);
-            // Health may change while the navigation frame is queued.
-            if (!allowPanelAction(value, live, component)) {
-                workspace.cancelLoading();
-                renderStatus(value, live);
-                return;
-            }
-            selectedPanel = component;
-            showingEnvironment = false;
-            if (reload) {
-                panelLoading[index] = true;
-                panelsLoaded[index] = true;
-                String address = index == 0 ? PANEL : NAPCAT_PANEL;
-                String current = panelViews[index].getUrl();
-                if (sameOrigin(Uri.parse(current == null ? "" : current), Uri.parse(address))) panelViews[index].reload();
-                else panelViews[index].loadUrl(address);
-            }
-            renderStatus(value, live);
-        });
+        RuntimeStatus.Snapshot current = monitor.current();
+        JSONObject target = RuntimeStatus.component(current.status, component);
+        if (!allowPanelAction(target, current.live, component)) return;
+        int index = "snowluma".equals(component) ? 1 : 0;
+        if (!matchesPanelRun(index, target)) invalidatePanel(index);
+        if (pendingPanel == index) return;
+        finishPending(false);
+        if (panelsLoaded[index] && !reload) {
+            selectPanel(index);
+            return;
+        }
+        pendingPanel = index;
+        navigation.select(index + 1, true);
+        workspace.beginNavigation(index + 1);
+        handler.postDelayed(loadTimeout, 30000);
+        WebView panel = panelViews[index];
+        if (panelLoading[index]) {
+            workspace.documentProgress(panel.getProgress());
+            return;
+        }
+        panelsLoaded[index] = false;
+        panelRunIds[index] = target.optString("run_id", "");
+        panelLoading[index] = true;
+        String address = index == 0 ? PANEL : SNOWLUMA_PANEL;
+        String url = panel.getUrl();
+        if (reload && url != null && sameOrigin(Uri.parse(url), Uri.parse(address))) panel.reload();
+        else panel.loadUrl(address);
     }
 
     private void menuAction(int which) {
-        if (which == 0 || which == 1) showInitialToken(which == 0 ? "kira" : "napcat");
+        if (which == 0 || which == 1) showInitialToken(which == 0 ? "kira" : "snowluma");
         else if (which == 2) refreshPanel("kira");
-        else if (which == 12) refreshPanel("napcat");
+        else if (which == 12) refreshPanel("snowluma");
         else if (which == 3) backups.show();
-        else if (which == 4) confirmNapcatUpdate();
-        else if (which == 13) confirmNapcatUninstall();
+        else if (which == 4) confirmSnowLumaUpdate();
+        else if (which == 13) confirmSnowLumaUninstall();
         else if (which == 14) onboarding.show();
         else if (which == 5) updater.show();
         else if (which == 9) batterySettings();
         else if (which == 10) showAbout();
         else if (which == 11) editEnvironment();
-        else if (which == 6 || which == 8) showLog(which == 8 ? "napcat" : "environment");
+        else if (which == 6 || which == 8) showLog(which == 8 ? "snowluma" : "environment");
     }
 
     private TextView dialogCopy(LinearLayout parent, String text, int size, int color, int top, int bottom) {
@@ -1016,7 +1139,7 @@ public final class MainActivity extends Activity {
         TextView marker = ShellCards.text(this, number, 12, BLUE);
         marker.setGravity(Gravity.CENTER);
         marker.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        marker.setBackground(ShellTheme.surface(this,ShellTheme.ROSE_SOFT,18,Color.TRANSPARENT));
+        marker.setBackground(ShellTheme.surface(this,ShellTheme.LAVENDER_SOFT,18,Color.TRANSPARENT));
         rail.addView(marker, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         if (!last) {
             View spine = new View(this);
@@ -1062,11 +1185,11 @@ public final class MainActivity extends Activity {
         parent.addView(tile, params);
     }
 
-    private void addBatteryTip(LinearLayout parent, String title, String note) {
+    private LinearLayout addBatteryTip(LinearLayout parent, String title, String note) {
         LinearLayout tip = new LinearLayout(this);
         tip.setGravity(Gravity.TOP);
         tip.setPadding(dp(2), dp(15), dp(2), 0);
-        TextView dot = ShellCards.text(this, "•", 17, ShellTheme.TEAL);
+        TextView dot = ShellCards.text(this, "•", 17, ShellTheme.SKY_INK);
         dot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         tip.addView(dot, new LinearLayout.LayoutParams(dp(18), -2));
         LinearLayout copy = ShellCards.column(this, 0);
@@ -1076,6 +1199,7 @@ public final class MainActivity extends Activity {
         dialogCopy(copy, note, 12, MUTED, 0, 0);
         tip.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
         parent.addView(tip, new LinearLayout.LayoutParams(-1, -2));
+        return copy;
     }
 
     private void addLogToolbar(LinearLayout parent, boolean terminal) {
@@ -1083,11 +1207,11 @@ public final class MainActivity extends Activity {
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.setPadding(dp(10), dp(8), dp(10), dp(8));
         TextView mode = ShellCards.text(this, terminal ? "LIVE TAIL" : "INSTALL TAIL", 10,
-            terminal ? 0xFFE6C9F0 : ShellTheme.MUTED);
+            terminal ? 0xFFD6E4FF : ShellTheme.MUTED);
         mode.setTypeface(Typeface.MONOSPACE);
         toolbar.addView(mode, new LinearLayout.LayoutParams(0, -2, 1));
         TextView range = ShellCards.text(this, terminal ? "stdout  ·  utf-8" : "last 32 KiB  ·  utf-8", 10,
-            terminal ? 0xFFD3BEDA : ShellTheme.MUTED);
+            terminal ? 0xFFC6D4F5 : ShellTheme.MUTED);
         range.setTypeface(Typeface.MONOSPACE);
         toolbar.addView(range);
         parent.addView(toolbar, new LinearLayout.LayoutParams(-1, -2));
@@ -1115,119 +1239,113 @@ public final class MainActivity extends Activity {
             .setNegativeButton("取消", null).show();
     }
 
-    private void confirmNapcatUpdate() {
-        if (!napcatInstalled(RuntimeStatus.read(this))) {
-            toast("本机 NapCat 尚未安装，请先在运行组件中安装");
-            return;
+    private boolean allowSnowLumaMaintenance(boolean repair) {
+        JSONObject status = RuntimeStatus.read(this);
+        if (!RuntimeStatus.canMaintainSnowLuma(status)) {
+            toast("请先完成当前操作或核验停止状态");
+            return false;
         }
-        LinearLayout content = ShellCards.column(this, 20);
-        LinearLayout release = new LinearLayout(this); release.setGravity(Gravity.CENTER_VERTICAL);
-        release.setPadding(dp(16),dp(14),dp(16),dp(14));
-        release.setBackground(ShellTheme.surface(this,ShellTheme.ROSE_SOFT,18,Color.TRANSPARENT));
-        release.addView(ShellIcons.view(this,ShellIcons.UPDATE),new LinearLayout.LayoutParams(dp(48),dp(48)));
-        LinearLayout copy=new LinearLayout(this); copy.setOrientation(LinearLayout.VERTICAL); copy.setPadding(dp(12),0,0,0);
-        copy.addView(ShellCards.text(this,"NapCat 更新",18,INK));
-        copy.addView(ShellCards.text(this,"先备份，再更新",12,ShellTheme.MUTED));
-        release.addView(copy,new LinearLayout.LayoutParams(0,-2,1)); content.addView(release);
-        ShellCards.step(content,"01","暂停并备份","备份程序与 QQ 数据，保留当前状态。",ShellTheme.TEAL);
-        ShellCards.step(content,"02","执行更新","从 xxynet/NapCatQQ 的 fork 获取新版本（原 NapNeko 仓库已删库），只更新 NapCat，不改变 KiraAI 配置。",ShellTheme.TEAL);
-        ShellCards.step(content,"03","恢复运行","按更新前状态恢复组件；结果可在日志查看。",ShellTheme.TEAL);
-        ShellDialogs.builder(this, ShellDialogs.Card.NAPCAT_UPDATE).setTitle("更新 NapCat").setView(ShellDialogs.scroll(this, content, .42f))
-            .setPositiveButton("开始更新", (confirm, button) -> invoke("napcat", "update"))
+        if (snowlumaInstalled(status)) return true;
+        if (repair) confirmSnowLumaInstall();
+        else toast("本机尚未安装 SnowLuma");
+        return false;
+    }
+
+    private void confirmSnowLumaUpdate() {
+        if (!allowSnowLumaMaintenance(true)) return;
+        ShellDialogs.builder(this, ShellDialogs.Card.SNOWLUMA_UPDATE).setTitle("修复 SnowLuma")
+            .setMessage("停止组件并重新校验 SnowLuma v2.4.3 和 Linux QQ。已保存的账号和配置会保留。")
+            .setPositiveButton("开始修复", (dialog, button) -> invoke("snowluma", "update"))
             .setNegativeButton("取消", null).show();
     }
 
-    /** R5C4: explicit uninstall of the local NapCat program. Settings are kept; QQ login data only goes on a second confirmation. */
-    private void confirmNapcatUninstall() {
-        JSONObject paths = RuntimeStatus.read(this).optJSONObject("paths");
-        String programPath = paths == null ? "" : paths.optString("napcat_program", "");
-        String dataPath = paths == null ? "" : paths.optString("napcat_data", "");
-        File program = new File(getFilesDir(), programPath);
-        if (programPath.isEmpty() || !program.exists()) {
-            toast("本机没有安装 NapCat");
-            return;
-        }
-        File data = dataPath.isEmpty() ? null : new File(getFilesDir(), dataPath);
-        new Thread(() -> {
-            long programBytes = treeBytes(program.toPath());
-            long dataBytes = data == null ? 0 : treeBytes(data.toPath());
-            runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showNapcatUninstall(programBytes, dataBytes); });
-        }, "napcat-uninstall-size").start();
-    }
-
-    private static long treeBytes(Path root) {
-        long[] total = {0};
-        if (!Files.isDirectory(root, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return 0;
-        try {
-            Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
-                @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
-                    if (attributes.isRegularFile()) total[0] += attributes.size();
-                    return FileVisitResult.CONTINUE;
-                }
-                @Override public FileVisitResult visitFileFailed(Path file, IOException failure) { return FileVisitResult.CONTINUE; }
-            });
-        } catch (IOException ignored) { }
-        return total[0];
-    }
-
-    private void showNapcatUninstall(long programBytes, long dataBytes) {
-        LinearLayout content = ShellCards.column(this, 20);
-        ShellCards.step(content,"01","保留配置与插件","NapCat 的配置、插件和面板令牌先复制到应用目录并逐个核对，以后重新安装本机 NapCat 时自动放回。",ShellTheme.TEAL);
-        ShellCards.step(content,"02","删除程序","删除 NapCat 与 Linux QQ 程序，约 " + RuntimeStatus.bytes(programBytes) + "。KiraAI、共享的系统依赖和已有的 NapCat 更新备份不受影响。",ShellTheme.TEAL);
-        ShellCards.step(content,"03","QQ 登录数据","默认保留（约 " + RuntimeStatus.bytes(dataBytes) + "），重新安装后可免重新登录。",ShellTheme.TEAL);
-        CheckBox deleteData = new CheckBox(this);
-        deleteData.setText("同时删除 QQ 登录数据");
-        deleteData.setTextColor(INK);
-        deleteData.setTextSize(13);
-        deleteData.setMinHeight(dp(48));
-        LinearLayout.LayoutParams checkParams = new LinearLayout.LayoutParams(-1, -2); checkParams.topMargin = dp(6);
-        content.addView(deleteData, checkParams);
-        ShellDialogs.builder(this, ShellDialogs.Card.NAPCAT_UPDATE).setTitle("卸载本机 NapCat").setView(ShellDialogs.scroll(this, content, .44f))
-            .setPositiveButton("卸载", (dialog, button) -> {
-                if (!deleteData.isChecked()) { submitNapcatUninstall(false); return; }
-                ShellDialogs.builder(this, ShellDialogs.Card.NAPCAT_UPDATE).setTitle("删除 QQ 登录数据？")
-                    .setMessage("QQ 的登录信息、聊天缓存和设置将被永久删除，无法恢复。重新安装后需要重新登录。")
-                    .setPositiveButton("删除并卸载", (again, which) -> submitNapcatUninstall(true))
-                    .setNegativeButton("取消", null).show();
-            })
-            .setNeutralButton("使用远程", (dialog, button) -> showRemoteNapcat())
+    private void confirmSnowLumaUninstall() {
+        if (!allowSnowLumaMaintenance(false)) return;
+        ShellDialogs.builder(this, ShellDialogs.Card.SNOWLUMA_UPDATE).setTitle("卸载本机 SnowLuma")
+            .setMessage("移除 SnowLuma 和配套 Linux QQ 程序，保留 QQ 登录数据与 SnowLuma 配置。")
+            .setPositiveButton("卸载", (dialog, button) -> submitSnowLumaUninstall())
             .setNegativeButton("取消", null).show();
     }
 
-    /** One private request file authorises one uninstall; the host runtime consumes it. */
-    private void submitNapcatUninstall(boolean deleteQqData) {
+    private void submitSnowLumaUninstall() {
+        if (!allowSnowLumaMaintenance(false)) return;
         File directory = RuntimeStatus.directory(this);
-        File request = new File(directory, "napcat-uninstall-request.json");
-        File temporary = new File(directory, "napcat-uninstall-request.json.tmp");
+        File request = new File(directory, "snowluma-uninstall-request.json");
         try {
-            if (Files.isSymbolicLink(request.toPath()) || Files.isSymbolicLink(temporary.toPath())) throw new IOException("Invalid request location");
-            Files.createDirectories(directory.toPath());
-            String body = new JSONObject().put("schema", "napcat-uninstall-request/v1").put("delete_qq_data", deleteQqData).toString();
-            Files.write(temporary.toPath(), body.getBytes(StandardCharsets.UTF_8));
-            Files.move(temporary.toPath(), request.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            selectedComponents = ComponentSelection.persist(this, "napcat", false);
+            String body = new JSONObject().put("schema", "snowluma-uninstall-request/v1").toString();
+            RuntimeFiles.publish(request.toPath(), body.getBytes(StandardCharsets.UTF_8), false);
+            selectedComponents = ComponentSelection.persist(this, "snowluma", false);
         } catch (Exception failure) {
             toast("无法提交卸载，请重试");
             return;
         }
-        invoke("napcat", "uninstall");
+        invoke("snowluma", "uninstall");
     }
 
-    private void confirmNapcatInstall() {
-        ShellDialogs.builder(this, ShellDialogs.Card.NAPCAT_UPDATE).setTitle("安装本机 NapCat")
-            .setMessage("将在手机的 Linux 环境安装 NapCat、Linux QQ 和所需系统依赖。已有 KiraAI 和 QQ 数据会保留。\n\n"
-                + "NapCat 来自 xxynet/NapCatQQ 的 fork 版本（首次安装 v4.9.43）：原 NapNeko/NapCatQQ 已删库，发布版本和官方安装脚本都无法再下载。"
-                + "安装包和安装脚本仍逐一校验大小与 SHA-256。")
-            .setPositiveButton("确认安装", (dialog, button) -> invoke("napcat", "install"))
-            .setNeutralButton("使用远程", (dialog, button) -> showRemoteNapcat())
+    private void confirmSnowLumaInstall() {
+        ShellDialogs.builder(this, ShellDialogs.Card.SNOWLUMA_UPDATE).setTitle("安装本机 SnowLuma")
+            .setMessage("将安装 SnowLuma v2.4.3、Linux QQ 3.2.36 和 QQ 画面组件。初次启动后，请打开 QQ 画面登录，并在 SnowLuma 面板确认用户协议和隐私政策。")
+            .setPositiveButton("确认安装", (dialog, button) -> invoke("snowluma", "install"))
+            .setNeutralButton("使用远程", (dialog, button) -> showRemoteSnowLuma())
             .setNegativeButton("取消", null).show();
     }
 
-    private void showRemoteNapcat() {
-        ShellDialogs.builder(this, ShellDialogs.Card.REMOTE).setTitle("使用远程 NapCat")
-            .setMessage("在 KiraAI 官方面板打开 QQ 适配器设置，填写服务器上的 NapCat OneBot 地址和令牌。如果手机已运行本机 NapCat，可以先停止它，安装数据会保留。")
+    private void showRemoteSnowLuma() {
+        ShellDialogs.builder(this, ShellDialogs.Card.REMOTE).setTitle("使用远程 SnowLuma")
+            .setMessage("在 SnowLuma 面板为账号启用 OneBot v11 WebSocket 服务，然后在 KiraAI 的 QQ 适配器中填写服务地址和访问令牌。")
             .setPositiveButton("打开 KiraAI 面板", (dialog, button) -> showPanel("kira"))
             .setNegativeButton("关闭", null).show();
+    }
+
+    private void showQqScreen() {
+        RuntimeStatus.Snapshot current = monitor.current();
+        JSONObject bridge = RuntimeStatus.component(current.status, "snowluma");
+        if (!current.live || !"snowluma".equals(bridge.optString("backend"))
+                || !"ready".equals(bridge.optString("state"))) {
+            toast("请先启动 SnowLuma，等待 QQ 画面就绪");
+            return;
+        }
+        String password = initialToken("qq-screen");
+        if (password.isEmpty()) {
+            toast("没有找到 QQ 画面密码，请重启 SnowLuma");
+            return;
+        }
+        LinearLayout content = ShellCards.column(this, 12);
+        TextView hint = dialogCopy(content, "输入画面密码后操作 QQ 登录窗口。", 13, MUTED, 0, 8);
+        addInlineAction(content, "显示画面密码", () -> {
+            hint.setText(password);
+            hint.setTextIsSelectable(true);
+        });
+        WebView screen = new WebView(this);
+        screen.getSettings().setJavaScriptEnabled(true);
+        screen.getSettings().setDomStorageEnabled(true);
+        screen.getSettings().setAllowFileAccess(false);
+        screen.getSettings().setAllowContentAccess(false);
+        screen.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return !qqScreenOrigin(request.getUrl());
+            }
+            @Override public android.webkit.WebResourceResponse shouldInterceptRequest(
+                    WebView view, WebResourceRequest request) {
+                if (qqScreenOrigin(request.getUrl())) return null;
+                return new android.webkit.WebResourceResponse("text/plain", "UTF-8", null);
+            }
+        });
+        content.addView(screen, new LinearLayout.LayoutParams(-1, 0, 1));
+        AlertDialog dialog = ShellDialogs.builder(this, ShellDialogs.Card.QQ_SCREEN).setTitle("QQ 画面")
+            .setView(content).setNegativeButton("关闭", null).create();
+        dialog.setOnDismissListener(ignored -> {
+            screen.stopLoading();
+            content.removeView(screen);
+            screen.destroy();
+        });
+        dialog.show();
+        screen.loadUrl("http://127.0.0.1:6100/vnc.html?autoconnect=true&resize=scale");
+    }
+
+    private static boolean qqScreenOrigin(Uri uri) {
+        return "http".equals(uri.getScheme()) && "127.0.0.1".equals(uri.getHost())
+            && uri.getPort() == 6100 && uri.getUserInfo() == null;
     }
 
     private void editEnvironment() {
@@ -1268,6 +1386,8 @@ public final class MainActivity extends Activity {
         content.addView(ShellFields.wrap(this, "自定义变量", editor), new LinearLayout.LayoutParams(-1, -2));
         dialogCopy(content, "编辑器内容会完整保留，保存时只校验配置格式。", 11, MUTED, 7, 3);
         dialogCopy(content, "默认 KIRA_TELEMETRY_ENABLED=0，关闭 KiraAI 遥测。", 11, ShellTheme.MUTED, 0, 6);
+        dialogCopy(content, "KIRA_WEBUI_HOST=0.0.0.0：让同一网络的设备也能打开 KiraAI 面板（仍需访问令牌），默认只限本机。", 11, ShellTheme.MUTED, 0, 6);
+        dialogCopy(content, "KIRA_HOST_APT_PACKAGES=ffmpeg：下次启动 KiraAI 时额外安装的系统软件包，用空格分隔。", 11, ShellTheme.MUTED, 0, 6);
         ScrollView scroll = ShellDialogs.scroll(this, content, .78f);
         AlertDialog dialog = ShellDialogs.builder(this, ShellDialogs.Card.EDITOR).setTitle("环境变量").setView(scroll)
             .setPositiveButton("保存", null).setNegativeButton("取消", null)
@@ -1313,51 +1433,29 @@ public final class MainActivity extends Activity {
         brandCopy.addView(strap, strapParams);
         badge.addView(brandCopy, new LinearLayout.LayoutParams(0, -2, 1));
         content.addView(badge, new LinearLayout.LayoutParams(-1, -2));
-        TextView intro = dialogCopy(content, "在手机本地管理 KiraAI 与 NapCat。\n组件启停、环境状态与官方面板，集中在一个应用中。", 13, MUTED, 8, 13);
+        TextView intro = dialogCopy(content, "在手机本地管理 KiraAI 与 SnowLuma。\n组件启停、环境状态与官方面板，集中在一个应用中。", 13, MUTED, 8, 13);
         intro.setGravity(Gravity.LEFT);
-        aboutVersionTaps=0;lastAboutVersionTap=0;
-        TextView build = dialogCopy(content,"版本 "+BuildConfig.VERSION_NAME+"  ·  Build "+BuildConfig.VERSION_CODE,12,BLUE,0,12);
-        build.setGravity(Gravity.CENTER);build.setMinHeight(dp(44));
-        build.setBackground(ShellTheme.surface(this,ShellTheme.LILAC_SOFT,16,Color.TRANSPARENT));
-        build.setContentDescription("版本号 "+BuildConfig.VERSION_NAME);
-        build.setOnClickListener(view->tapAboutVersion());ShellDialogs.pressFeedback(build);
+        TextView build = dialogCopy(content, "版本 " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE, 12, MUTED, 0, 12);
+        build.setGravity(Gravity.CENTER);
         LinearLayout versions = new LinearLayout(this);
         versions.setOrientation(LinearLayout.HORIZONTAL);
         JSONObject status = RuntimeStatus.read(this);
-        for (String name : new String[]{"kira", "napcat"}) {
+        for (String name : new String[]{"kira", "snowluma"}) {
             JSONObject component = RuntimeStatus.component(status, name);
             String installed = component.isNull("version") ? "" : component.optString("version");
-            addVersionTile(versions, "kira".equals(name) ? "KiraAI" : "NapCat",
+            addVersionTile(versions, "kira".equals(name) ? "KiraAI" : "SnowLuma",
                 installed.isEmpty() ? "未读取到组件版本" : installed,
-                "kira".equals(name) ? BLUE : ShellTheme.TEAL);
+                "kira".equals(name) ? BLUE : ShellTheme.SKY_INK);
         }
         content.addView(versions, new LinearLayout.LayoutParams(-1, -2));
         TextView note = dialogCopy(content, "账号登录、模型与业务配置由各自官方面板管理。", 11, MUTED, 15, 3);
         note.setGravity(Gravity.CENTER);
         dialogCopy(content,"项目主页",12,BLUE,15,4).setAccessibilityHeading(true);
         addProjectLink(content,"01","KiraAI 手机版","Android 环境与组件管理","https://github.com/fcll32/KiraAI-Android");
-        addProjectLink(content,"02","KiraAI","AI 核心与官方管理面板","https://github.com/KiraAI-Dev/KiraAI");
-        addProjectLink(content,"03","NapCatQQ（fork）","QQ 消息桥接组件 · 原仓库已删库","https://github.com/xxynet/NapCatQQ/releases/tag/v4.9.43");
+        addProjectLink(content,"02","KiraAI","AI 核心与官方管理面板","https://github.com/xxynet/KiraAI");
+        addProjectLink(content,"03","SnowLuma","OneBot v11 QQ 桥接","https://github.com/xxynet/SnowLuma/releases/tag/v2.4.3");
         ShellDialogs.builder(this,ShellDialogs.Card.ABOUT).setTitle("关于").setView(ShellDialogs.scroll(this,content,.56f))
             .setPositiveButton("关闭",null).show();
-    }
-
-    /** 版本号连续五次轻点，仅打开换 UI 彩蛋入口，不改变当前主题或运行状态。 */
-    private void tapAboutVersion() {
-        if(easterEggOpen) return;
-        long now=android.os.SystemClock.elapsedRealtime();
-        if(now-lastAboutVersionTap>1200) aboutVersionTaps=0;
-        lastAboutVersionTap=now;
-        if(++aboutVersionTaps<5) return;
-        aboutVersionTaps=0;easterEggOpen=true;
-        LinearLayout content=ShellCards.column(this,20);
-        LinearLayout emblem=new LinearLayout(this);emblem.setGravity(Gravity.CENTER);
-        emblem.addView(ShellIcons.view(this,ShellIcons.SETTINGS),new LinearLayout.LayoutParams(dp(64),dp(64)));
-        content.addView(emblem,new LinearLayout.LayoutParams(-1,dp(76)));
-        ShellCards.section(content,"隐藏入口","另一片天空","换 UI 的彩蛋入口已找到。更多界面风格正在准备中。",BLUE);
-        AlertDialog egg=ShellDialogs.builder(this,ShellDialogs.Card.ABOUT).setTitle("界面彩蛋").setView(content)
-            .setPositiveButton("期待一下",null).create();
-        egg.setOnDismissListener(ignored->{easterEggOpen=false;aboutVersionTaps=0;lastAboutVersionTap=0;});egg.show();
     }
 
     private void addProjectLink(LinearLayout parent,String number,String name,String summary,String url) {
@@ -1379,7 +1477,9 @@ public final class MainActivity extends Activity {
     }
 
     private void showDeviceStatus() {
-        JSONObject value=RuntimeStatus.read(this); boolean live=RuntimeStatus.alive(this);
+        RuntimeStatus.Snapshot current = monitor.current();
+        JSONObject value = current.status;
+        boolean live = current.live;
         LinearLayout content=ShellCards.column(this,20);
         ShellCards.section(content,"本机状态",RuntimeStatus.shellState(value,live),RuntimeStatus.title(value),BLUE);
         ShellCards.pair(content,"手机",Build.MANUFACTURER+" "+Build.MODEL,BLUE);
@@ -1417,10 +1517,10 @@ public final class MainActivity extends Activity {
             if (retention.optJSONArray("errors")!=null && retention.optJSONArray("errors").length()>0) summary+="\n部分项目清理失败，下次启动重试";
             ShellCards.pair(content,"自动清理",summary,BLUE);
         }
-        for (String id:new String[]{"kira","napcat"}) {
+        for (String id:new String[]{"kira","snowluma"}) {
             JSONObject component=RuntimeStatus.component(value,id);
             String description=RuntimeStatus.phase(component.optString("state","stopped"));
-            if ("napcat".equals(id)) description += napcatInstalled(value) ? " · 已安装" : " · 未安装";
+            if ("snowluma".equals(id)) description += snowlumaInstalled(value) ? " · 已安装" : " · 未安装";
             description += selectedComponents.contains(id) ? " · 已选择" : " · 未选择";
             boolean ready=live && "ready".equals(component.optString("state"));
             if (ready) description+=" · "+RuntimeStatus.panelHealthLabel(RuntimeStatus.panelHealth(this, component));
@@ -1430,7 +1530,7 @@ public final class MainActivity extends Activity {
             if (!detail.isEmpty() && !component.isNull("detail") && !(ready && "官方面板已就绪".equals(detail))) description+="\n"+detail;
             String error=component.optString("error","");
             if (!error.isEmpty() && !component.isNull("error") && !error.equals(detail)) description+="\n"+error;
-            ShellCards.pair(content,"kira".equals(id) ? "KiraAI" : "NapCat",description,BLUE);
+            ShellCards.pair(content,"kira".equals(id) ? "KiraAI" : "SnowLuma",description,BLUE);
         }
         if (RuntimeStatus.requiresCleanup(this, value)) {
             dialogCopy(content,"先停止全部组件，再检查残留进程。核验通过后可手动启动。",12,MUTED,12,8);
@@ -1451,7 +1551,7 @@ public final class MainActivity extends Activity {
     }
 
     private String initialToken(String component) {
-        if(!"kira".equals(component)&&!"napcat".equals(component))return "";
+        if (!"kira".equals(component) && !"snowluma".equals(component) && !"qq-screen".equals(component)) return "";
         File file=new File(RuntimeStatus.directory(this),"initial-"+component+"-token.json");
         JSONObject record=RuntimeStatus.readJson(file);
         if(!"recorded".equals(record.optString("state"))||record.isNull("token"))return "";
@@ -1459,10 +1559,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showInitialToken(String component) {
-        String name="kira".equals(component)?"KiraAI":"NapCat";
+        String name="kira".equals(component)?"KiraAI":"SnowLuma";
         String token=initialToken(component);
         LinearLayout content=ShellCards.column(this,20);
-        ShellCards.section(content,"首次生成的记录",name+" 默认令牌",
+        ShellCards.section(content,"首次生成的记录",name+("kira".equals(component) ? " 默认令牌" : " 初始密码"),
             "仅保留首次配置时的默认值；后续修改面板令牌，不会更新这里的记录。",BLUE);
         if(token.isEmpty()) {
             dialogCopy(content,"尚未记录首次默认令牌。新安装需先完成组件准备；旧版未留下记录时，无法可靠恢复最初的值。",13,MUTED,0,10);
@@ -1482,10 +1582,13 @@ public final class MainActivity extends Activity {
             });
         }
         dialogCopy(content,"如何使用",13,BLUE,14,5).setAccessibilityHeading(true);
-        dialogCopy(content,"1. 在底栏打开 "+name+" 面板。\n2. 如果仍使用首次默认值，复制后粘贴到该面板的令牌登录框。\n3. KiraAI 与 NapCat 的令牌分别使用，不能混用。",12,MUTED,0,10);
+        dialogCopy(content,"kira".equals(component)
+            ? "打开 KiraAI 面板，在令牌登录框中粘贴默认令牌。"
+            : "打开 SnowLuma 面板，输入初始密码。按面板引导确认协议，并在进程列表接入已登录的 QQ。",
+            12,MUTED,0,10);
         TextView note=dialogCopy(content,"如果您后来改过令牌，此处显示的默认值可能已无法登录。请使用您自己设置的新值，应用不会显示它。",12,BLUE,0,0);
-        note.setPadding(dp(12),dp(10),dp(12),dp(10));note.setBackground(ShellTheme.surface(this,ShellTheme.ROSE_SOFT,16,Color.TRANSPARENT));
-        AlertDialog dialog=ShellDialogs.builder(this,"kira".equals(component) ? ShellDialogs.Card.KIRA_TOKEN : ShellDialogs.Card.NAPCAT_TOKEN)
+        note.setPadding(dp(12),dp(10),dp(12),dp(10));note.setBackground(ShellTheme.surface(this,ShellTheme.LAVENDER_SOFT,16,Color.TRANSPARENT));
+        AlertDialog dialog=ShellDialogs.builder(this,"kira".equals(component) ? ShellDialogs.Card.KIRA_TOKEN : ShellDialogs.Card.SNOWLUMA_TOKEN)
             .setTitle(name+" 首次默认令牌")
             .setView(ShellDialogs.scroll(this,content,.52f)).setPositiveButton("复制默认令牌",null).setNegativeButton("关闭",null).create();
         dialog.setOnShowListener(ignored->{Button copy=dialog.getButton(AlertDialog.BUTTON_POSITIVE);copy.setEnabled(!token.isEmpty());copy.setOnClickListener(view->copyToken(component));});
@@ -1496,7 +1599,7 @@ public final class MainActivity extends Activity {
         String token=initialToken(component);
         if(token.isEmpty()){toast("没有可复制的首次默认令牌");return;}
         ClipboardManager clipboard=getSystemService(ClipboardManager.class);
-        ClipData clip=ClipData.newPlainText(("kira".equals(component)?"KiraAI":"NapCat")+" 首次默认令牌",token);
+        ClipData clip=ClipData.newPlainText(("kira".equals(component)?"KiraAI":"SnowLuma")+" 首次默认令牌",token);
         android.os.PersistableBundle extras=new android.os.PersistableBundle();
         extras.putBoolean("android.content.extra.IS_SENSITIVE",true);clip.getDescription().setExtras(extras);
         clipboard.setPrimaryClip(clip);
@@ -1504,10 +1607,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showLog(String component) {
-        if (!"environment".equals(component) && !"napcat".equals(component)) return;
-        boolean terminal = "napcat".equals(component);
+        if (!"environment".equals(component) && !"snowluma".equals(component)) return;
+        boolean terminal = "snowluma".equals(component);
         LinearLayout content = ShellCards.column(this, terminal ? 10 : 18);
-        dialogCopy(content, "仅显示最近一段记录，刷新不会改变日志文件。", 11, terminal ? 0xFFD5C3DC : MUTED, 0, 11);
+        dialogCopy(content, "仅显示最近一段记录，刷新不会改变日志文件。", 11, terminal ? 0xFFC9D7F8 : MUTED, 0, 11);
         LinearLayout reading = ShellCards.column(this, 12);
         reading.setPadding(dp(13), dp(11), dp(13), dp(13));
         // 日志阅读区是一张圆角卡：浅色带细边，终端色不描边；内容按圆角轮廓裁剪。
@@ -1516,7 +1619,7 @@ public final class MainActivity extends Activity {
         reading.setClipToOutline(true);
         addLogToolbar(reading, terminal);
         View rule = new View(this);
-        rule.setBackgroundColor(terminal ? 0xFF6A506F : ShellTheme.LINE);
+        rule.setBackgroundColor(terminal ? 0xFF525879 : ShellTheme.LINE);
         LinearLayout.LayoutParams ruleParams = new LinearLayout.LayoutParams(-1, dp(1));
         ruleParams.topMargin = dp(10);
         ruleParams.bottomMargin = dp(2);
@@ -1527,8 +1630,8 @@ public final class MainActivity extends Activity {
         ScrollView scroll = ShellDialogs.scroll(this, content, terminal ? .66f : .38f);
         scroll.setMinimumHeight(dp(terminal ? 180 : 120));
         loadLog(component, log);
-        AlertDialog dialog = ShellDialogs.builder(this, terminal ? ShellDialogs.Card.NAPCAT_LOG : ShellDialogs.Card.ENVIRONMENT_LOG)
-            .setTitle("napcat".equals(component) ? "NapCat 日志" : "环境安装日志")
+        AlertDialog dialog = ShellDialogs.builder(this, terminal ? ShellDialogs.Card.SNOWLUMA_LOG : ShellDialogs.Card.ENVIRONMENT_LOG)
+            .setTitle("snowluma".equals(component) ? "SnowLuma 日志" : "环境安装日志")
             .setView(scroll).setPositiveButton("关闭", null).setNeutralButton("刷新", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             .setOnClickListener(view -> loadLog(component, log)));
@@ -1544,7 +1647,7 @@ public final class MainActivity extends Activity {
             input.readFully(bytes);
             log.setLogText(new String(bytes, StandardCharsets.UTF_8));
         } catch (Exception error) { log.setLogText("该日志暂未生成。"); }
-        if ("napcat".equals(component)) tintLogText(log, 0xFFE5D5EB);
+        if ("snowluma".equals(component)) tintLogText(log, 0xFFE1E6FE);
     }
 
     private void batterySettings() {
@@ -1554,13 +1657,13 @@ public final class MainActivity extends Activity {
         LinearLayout state = new LinearLayout(this);
         state.setGravity(Gravity.CENTER_VERTICAL);
         state.setPadding(dp(15), dp(15), dp(15), dp(15));
-        state.setBackground(ShellTheme.surface(this,ShellTheme.tint(ShellTheme.TEAL),18,ShellTheme.LINE));
+        state.setBackground(ShellTheme.surface(this,ShellTheme.tint(ShellTheme.SKY_INK),18,ShellTheme.LINE));
         FrameLayout dial = new FrameLayout(this);
-        TextView marker = ShellCards.text(this, exempt ? "✓" : "!", 19, ShellTheme.TEAL);
+        TextView marker = ShellCards.text(this, exempt ? "✓" : "!", 19, ShellTheme.SKY_INK);
         marker.setGravity(Gravity.CENTER);
         marker.setBackgroundColor(Color.TRANSPARENT);
         dial.addView(marker, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER));
-        TextView dialCaption = ShellCards.text(this, exempt ? "已允许" : "待调整", 8, ShellTheme.TEAL);
+        TextView dialCaption = ShellCards.text(this, exempt ? "已允许" : "待调整", 8, ShellTheme.SKY_INK);
         dialCaption.setGravity(Gravity.CENTER);
         dialCaption.setTypeface(Typeface.MONOSPACE);
         FrameLayout.LayoutParams dialCaptionParams = new FrameLayout.LayoutParams(dp(62), dp(16), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -1569,14 +1672,27 @@ public final class MainActivity extends Activity {
         state.addView(dial, new LinearLayout.LayoutParams(dp(64), dp(52)));
         LinearLayout statusCopy = ShellCards.column(this, 0);
         statusCopy.setPadding(dp(12), 0, 0, 0);
-        TextView current = dialogCopy(statusCopy, exempt ? "后台运行已放行" : "允许持续后台运行", 19, ShellTheme.TEAL, 0, 3);
+        TextView current = dialogCopy(statusCopy, exempt ? "后台运行已放行" : "允许持续后台运行", 19, ShellTheme.SKY_INK, 0, 3);
         current.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         dialogCopy(statusCopy, exempt ? "本应用不受系统电池优化限制" : "先检查系统电池优化限制", 11, MUTED, 0, 0);
         state.addView(statusCopy, new LinearLayout.LayoutParams(0, -2, 1));
         content.addView(state, new LinearLayout.LayoutParams(-1, -2));
-        dialogCopy(content,"后台运行检查",12,ShellTheme.TEAL,16,0).setAccessibilityHeading(true);
+        dialogCopy(content,"后台运行检查",12,ShellTheme.SKY_INK,16,0).setAccessibilityHeading(true);
         addBatteryTip(content, "保留通知", "运行时请保留常驻通知，便于系统维持服务状态。");
         addBatteryTip(content, "允许后台活动", "在手机的应用管理中允许后台活动；厂商的省电策略仍可能结束运行。");
+        // Android 12 起系统会结束应用派生的子进程（全机超过 32 个等），KiraAI、SnowLuma 都运行在子进程里。
+        if (Build.VERSION.SDK_INT >= 34)
+            addBatteryTip(content, "子进程限制", "组件常被系统结束时，可在开发者选项中打开“停用子进程限制”。");
+        else if (Build.VERSION.SDK_INT >= 31) {
+            LinearLayout tip = addBatteryTip(content, "子进程限制",
+                "组件常被系统结束时，可能是 Android 12 起的子进程限制。本机没有开关，可在电脑上用 adb 执行（长按复制）：");
+            TextView command = dialogCopy(tip, Build.VERSION.SDK_INT == 31
+                ? "adb shell \"/system/bin/device_config set_sync_disabled_for_tests persistent; "
+                    + "/system/bin/device_config put activity_manager max_phantom_processes 2147483647\""
+                : "adb shell settings put global settings_enable_monitor_phantom_procs false", 11, INK, 6, 0);
+            command.setTypeface(Typeface.MONOSPACE);
+            command.setTextIsSelectable(true);
+        }
         ShellDialogs.builder(this, ShellDialogs.Card.BATTERY).setTitle("后台与电池设置").setView(ShellDialogs.scroll(this, content, .44f))
             .setPositiveButton("打开系统设置", (dialog, which) -> {
                 try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
@@ -1605,28 +1721,39 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if(selectedPanel!=null&&!showingEnvironment){int index="napcat".equals(selectedPanel)?1:0;if(panelLoading[index])workspace.beginNavigation(index+1,true);}
-        handler.post(refresh);for(WebView panel:panelViews)panel.onResume();
+        for (WebView panel : panelViews) panel.onResume();
+        monitor.start();
     }
     @Override protected void onPause() {
-        handler.removeCallbacks(refresh);
+        monitor.stop();
         clearNotice();
-        navigationGeneration++;navigationQueued=false;workspace.cancelLoading();
+        finishPending(false);
         workspace.finishTransition();
-        for (FrameLayout card:componentCards) {
-            card.animate().cancel(); card.setRotationY(0); card.setTag(Boolean.FALSE);
+        // 停在当前可见的一面。取消翻转后恢复缩放和点击，避免切回时卡在侧面。
+        for (FrameLayout card : componentCards) {
+            if (!Boolean.TRUE.equals(card.getTag())) continue;
+            card.animate().cancel();
+            card.setRotationY(0);
+            card.setScaleX(1);
+            card.setScaleY(1);
+            card.setTag(Boolean.FALSE);
         }
-        for (WebView panel : panelViews) panel.onPause(); CookieManager.getInstance().flush(); super.onPause();
+        for (WebView panel : panelViews) panel.onPause();
+        CookieManager.getInstance().flush();
+        super.onPause();
     }
     @Override public void onBackPressed() {
         if (onboarding.isShowing()) onboarding.close();
         else if (drawer.isOpen()) drawer.close();
+        else if (pendingPanel >= 0) { finishPending(false); syncWorkspace(true); }
         else if (!showingEnvironment && web.canGoBack()) web.goBack();
         else if (!showingEnvironment) showEnvironment();
+        else if (hudChoice.isSelected() && hud.collapse()) return;
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        handler.removeCallbacks(refresh);
+        monitor.close();
+        handler.removeCallbacks(loadTimeout);
         if (nightAnimator != null) { nightAnimator.removeAllUpdateListeners(); nightAnimator.cancel(); nightAnimator = null; }
         ShellDialogs.dispose(this);
         clearNotice();

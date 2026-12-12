@@ -29,9 +29,9 @@ class RuntimeEnvironmentTests(unittest.TestCase):
     def save(self, value):
         self.path.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
 
-    def guest(self):
+    def guest(self, extra_environment=None):
         argv = runtime._guest_argv('/apk/lib', self.home / 'root', self.home,
-            ['/opt/KiraAI/venv/bin/python', '-u', '/opt/KiraAI/main.py'], 'owned-run')
+            ['/opt/KiraAI/venv/bin/python', '-u', '/opt/KiraAI/main.py'], 'owned-run', extra_environment)
         start = argv.index('/usr/bin/env')
         end = argv.index('/bin/sh', start)
         self.assertEqual(argv[start + 1], '-i')
@@ -65,6 +65,19 @@ class RuntimeEnvironmentTests(unittest.TestCase):
         self.assertEqual(self.guest()[1]['KIRA_TELEMETRY_ENABLED'], '1')
         self.path.unlink()
         self.assertEqual(load_environment(self.home), {'KIRA_TELEMETRY_ENABLED': '0'})
+
+    def test_kira_allocator_defaults_are_opt_in_and_user_values_win(self):
+        self.assertNotIn('MALLOC_ARENA_MAX', self.guest()[1])
+        self.assertNotIn('MALLOC_MMAP_THRESHOLD_', self.guest()[1])
+        environment = self.guest(runtime.KIRA_ALLOCATOR_ENVIRONMENT)[1]
+        self.assertEqual(environment['MALLOC_ARENA_MAX'], '2')
+        self.assertEqual(environment['MALLOC_MMAP_THRESHOLD_'], '131072')
+        self.assertEqual(environment['KIRA_TELEMETRY_ENABLED'], '0')
+        self.save({'MALLOC_ARENA_MAX': '4'})
+        environment = self.guest(runtime.KIRA_ALLOCATOR_ENVIRONMENT)[1]
+        self.assertEqual(environment['MALLOC_ARENA_MAX'], '4')
+        self.assertEqual(environment['MALLOC_MMAP_THRESHOLD_'], '131072')
+        self.assertEqual(runtime.KIRA_ALLOCATOR_ENVIRONMENT['MALLOC_ARENA_MAX'], '2')
 
     def test_invalid_settings_fail_without_echoing_values(self):
         secret = 'do-not-echo-this-value'
@@ -106,27 +119,46 @@ class RuntimeEnvironmentTests(unittest.TestCase):
             self.assertIsNone(runtime._run_id)
 
 
-class OfficialTelemetryEnvironmentTests(unittest.TestCase):
-    def test_official_pinned_client_exits_before_network_initialization(self):
-        """Execute official code with network constructors replaced by traps."""
-        # Prepared runtime: KIRA_RUNTIME_BUILD, the build/runtime beside these tests (exists in the cache-root test copy), or the cache root.
-        relative = Path('android-kira-host/build/runtime')
-        cache = 'BaiduNetdiskDownload/kira这是缓存之类/workspaces/kira'
-        candidates = [Path(os.environ['KIRA_RUNTIME_BUILD'])] if os.environ.get('KIRA_RUNTIME_BUILD') else []
-        candidates += [Path(__file__).resolve().parents[2] / relative, Path('D:/') / cache / relative, Path('/mnt/d') / cache / relative]
-        build = next((path for path in candidates if (path / 'assets/official-kira-seed.zip').is_file()
-                      and (path / 'official-source-integrity.json').is_file()), None)
-        if build is None:
-            self.skipTest('Pinned official Kira v3.1.2 prepared source is unavailable: set KIRA_RUNTIME_BUILD, or run from the cache-root test copy')
-        seed = build / 'assets/official-kira-seed.zip'
-        integrity_path = build / 'official-source-integrity.json'
-        integrity = json.loads(integrity_path.read_text(encoding='utf-8'))
-        self.assertEqual(integrity['commit'], '89013745ba3281bdc248e704bbcb619417cf4f57')
-        item = next(item for item in integrity['files'] if item['path'] == 'core/telemetry/client.py')
-        with zipfile.ZipFile(seed) as package:
-            source = package.read('KiraAI/core/telemetry/client.py')
+class OfficialSeedTests(unittest.TestCase):
+    def setUp(self):
+        default = Path(__file__).resolve().parents[1] / 'build/runtime'
+        build = Path(os.environ.get('KIRA_RUNTIME_BUILD', default))
+        if 'KIRA_RUNTIME_BUILD' not in os.environ and not (build / 'assets/official-kira-seed.zip').is_file():
+            self.skipTest('Prepare the official seed or set KIRA_RUNTIME_BUILD to run this integration test')
+        self.build = build
+        self.seed = build / 'assets/official-kira-seed.zip'
+        self.pin = json.loads((Path(__file__).resolve().parents[1] / 'official-seed.json').read_text(encoding='utf-8'))
+        self.integrity = json.loads((build / 'official-source-integrity.json').read_text(encoding='utf-8'))
+        self.assertEqual(self.integrity['commit'], self.pin['commit'])
+        self.assertEqual(self.integrity['version'], self.pin['version'])
+
+    def test_fresh_install_uses_pinned_program_and_panel(self):
+        manifest = json.loads((self.build / 'assets/host-runtime.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['frontendArtifact'], {**self.pin['frontend'], 'version': self.pin['version']})
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / 'guest'
+            root.mkdir()
+            code = runtime._stage_source(self.seed, root, home, manifest)
+            record = json.loads((home / 'linux-runtime/official-install.json').read_text())
+            self.assertEqual(record['state'], 'complete')
+            self.assertEqual(record['initial_commit'], self.pin['commit'])
+            self.assertEqual(record['version'], self.pin['version'])
+            self.assertEqual((home / 'kira-core/dist/.version').read_text(), self.pin['version'])
+            for item in self.integrity['files']:
+                self.assertEqual(hashlib.sha256((code / item['path']).read_bytes()).hexdigest(),
+                                 item['sha256'], item['path'])
+
+    def checked_source(self, name):
+        item = next(item for item in self.integrity['files'] if item['path'] == name)
+        with zipfile.ZipFile(self.seed) as package:
+            source = package.read('KiraAI/' + name)
         self.assertEqual(hashlib.sha256(source).hexdigest(), item['sha256'])
         self.assertEqual(len(source), item['size'])
+        return compile(source, 'official-kira-seed.zip!/KiraAI/' + name, 'exec')
+
+    def test_official_telemetry_default_and_android_events_offline(self):
+        """Exercise both paths without contacting the telemetry service."""
         network = Mock(side_effect=AssertionError('Telemetry network constructor must not run'))
         logger = Mock()
         def module(name, **attributes):
@@ -136,24 +168,25 @@ class OfficialTelemetryEnvironmentTests(unittest.TestCase):
         stubs = {
             'httpx': module('httpx', AsyncClient=network, AsyncHTTPTransport=network),
             'core': module('core'),
-            'core.config': module('core.config', VERSION='v3.1.2', KiraConfig=object),
+            'core.config': module('core.config', VERSION=self.pin['version'], KiraConfig=object),
             'core.db': module('core.db'),
             'core.db.service': module('core.db.service', DatabaseService=object),
             'core.logging_manager': module('core.logging_manager', get_logger=lambda *args: logger),
             'core.statistics': module('core.statistics', Statistics=object),
             'core.utils': module('core.utils'),
-            'core.utils.path_utils': module('core.utils.path_utils', get_data_path=lambda: build),
-            'core.utils.system_info': module('core.utils.system_info', collect_system_profile=Mock(), get_anonymous_machine_id=Mock()),
+            'core.utils.path_utils': module('core.utils.path_utils', get_data_path=lambda: self.build),
+            'core.utils.system_info': module('core.utils.system_info', collect_system_profile=lambda: {}, get_anonymous_machine_id=Mock()),
             'core.telemetry': module('core.telemetry'),
             'core.telemetry.geolocation': module('core.telemetry.geolocation', fetch_country_code=network),
-            'core.telemetry.models': module('core.telemetry.models', TelemetryEvent=object, TelemetryEventType=object),
+            'core.telemetry.models': module('core.telemetry.models'),
         }
         config = Mock()
         config.get_config.return_value = {'enabled': True}
         with patch.dict(sys.modules, stubs):
             official = module('core.telemetry.client')
             official.__package__ = 'core.telemetry'
-            exec(compile(source, 'official-kira-seed.zip!/KiraAI/core/telemetry/client.py', 'exec'), official.__dict__)
+            exec(self.checked_source('core/telemetry/models.py'), stubs['core.telemetry.models'].__dict__)
+            exec(self.checked_source('core/telemetry/client.py'), official.__dict__)
             for disabled in ('0', 'false', 'no'):
                 with self.subTest(disabled=disabled), patch.dict(os.environ, {'KIRA_TELEMETRY_ENABLED': disabled}):
                     client = official.TelemetryClient(None, config)
@@ -162,6 +195,18 @@ class OfficialTelemetryEnvironmentTests(unittest.TestCase):
                     self.assertIsNone(client._http_client)
                     self.assertIsNone(client._worker_task)
                     self.assertIsNone(client._init_task)
+            config.get_config.return_value = {'client_uuid': 'offline', 'secret_key': 'offline'}
+            command = runtime._official_command()
+            self.assertEqual(command[0], '/usr/bin/env')
+            key, value = command[1].split('=', 1)
+            with patch.dict(os.environ, {key: value, 'KIRA_TELEMETRY_ENABLED': '1'}):
+                client = official.TelemetryClient(None, config)
+                client.send_system_startup()
+                client.send_system_shutdown(123)
+                for expected in ('system_startup', 'system_shutdown'):
+                    payload = client._send_queue.get_nowait().to_payload()
+                    self.assertEqual(payload['event_type'], expected)
+                    self.assertEqual(payload['data']['launch_source'], 'android')
         network.assert_not_called()
 
 

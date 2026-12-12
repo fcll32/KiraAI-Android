@@ -14,7 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
 import retention
 import host_runtime as runtime
-import napcat_runtime as napcat
+import snowluma_runtime as snow
 from linux_installer import InstallationCancelled
 
 MIB = 1024 * 1024
@@ -27,8 +27,8 @@ class RetentionTests(unittest.TestCase):
         self.home = Path(self.temp.name) / 'files'
         self.state = self.home / 'linux-runtime'
         self.root = self.state / 'rootfs-0123456789abcdef'
-        self.napcat = self.state / 'napcat'
-        for path in (self.root / 'opt/KiraAI', self.home / 'kira-core', self.napcat / 'attempts', self.napcat / 'downloads',
+        self.snowluma = self.state / 'snowluma'
+        for path in (self.root / 'opt/KiraAI', self.home / 'kira-core', self.snowluma / 'downloads',
                      self.state / 'backups', self.state / 'panel-backups'):
             path.mkdir(parents=True)
         self.cancel = threading.Event()
@@ -58,7 +58,7 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((self.state / 'kira.log.1').read_bytes()[:1], b'4')
         self.assertEqual((self.state / 'kira.log.2').read_bytes()[:1], b'3')
         self.assertFalse((self.state / 'kira.log.3').exists())
-        small = self.state / 'napcat.log'
+        small = self.state / 'snowluma.log'
         small.write_bytes(b'short log')
         self.apply()
         self.assertEqual(small.read_bytes(), b'short log')
@@ -74,53 +74,76 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(log.read_bytes(), b'after')
         self.assertEqual((self.state / 'kira.log.1').stat().st_size, retention.LOG_LIMIT + 1)
 
-    def attempt(self, name, state, age):
-        path = self.napcat / 'attempts' / name
-        path.mkdir()
-        (path / 'attempt.json').write_text(json.dumps({'state': state}))
-        (path / 'install.sh').write_bytes(b'copy')
-        moment = time.time() - age
-        os.utime(path / 'attempt.json', (moment, moment))
-        return path
+    def test_failed_live_copy_preserves_all_log_generations(self):
+        log = self.state / 'kira.log'
+        first = self.state / 'kira.log.1'
+        second = self.state / 'kira.log.2'
+        for path, data in ((log, b'abcdefgh'), (first, b'first'), (second, b'second')):
+            path.write_bytes(data)
+        original_open = Path.open
 
-    def test_only_three_recent_install_records_are_kept_and_failures_wait_for_the_user(self):
-        names = {}
-        for index, (state, age) in enumerate([('complete', 10), ('complete', 20), ('failed', 30),
-                                              ('complete', 40), ('complete', 50), ('failed', 60), ('installing', 70)]):
-            names[index] = self.attempt('%032x' % index, state, age).name
-        stray = self.napcat / 'attempts/notes'; stray.mkdir()
-        report = self.apply()
-        remaining = {path.name for path in (self.napcat / 'attempts').iterdir()}
-        # Newest three finished, the old failure kept for review, the running one untouched; two old completes go.
-        self.assertEqual(remaining, {names[0], names[1], names[2], names[5], names[6], 'notes'})
-        reasons = {(item['name'], item['reason']) for item in report['kept_for_review']}
-        self.assertIn((names[5], 'failed'), reasons)
-        self.assertIn(('notes', 'unrecognised'), reasons)
+        class ShortRead(io.BufferedRandom):
+            def read(self, size=-1):
+                raise OSError('read failed during rotation')
 
-    def test_an_unfinished_installation_keeps_all_its_records_and_downloads(self):
-        for index in range(6):
-            self.attempt('%032x' % index, 'complete', 10 * index)
-        old = self.napcat / 'downloads/NapCat.Shell-v4.18.42.zip'; old.write_bytes(b'old shell')
-        (self.root / napcat.NAPCAT_PENDING[1:]).write_text(json.dumps(
-            {'attempt': '%032x' % 5, 'shell': {'filename': 'NapCat.Shell-v4.18.42.zip'}}))
-        self.apply(napcat_current=('NapCat.Shell-v4.9.43.zip',))
-        self.assertEqual(len(list((self.napcat / 'attempts').iterdir())), 6)
-        self.assertTrue(old.exists())
+        def open_log(path, mode='r', *args, **kwargs):
+            if path == log and mode in ('rb', 'r+b'):
+                return ShortRead(io.FileIO(path, 'r+'))
+            return original_open(path, mode, *args, **kwargs)
 
-    def test_download_cache_keeps_only_the_current_version(self):
-        downloads = self.napcat / 'downloads'
-        files = {'NapCat.Shell-v4.18.42.zip': b'old', 'NapCat.Shell-v4.9.43.zip': b'current',
-                 'napcat-install-' + 'a' * 40 + '.sh': b'old installer', napcat.INSTALLER.filename: b'installer',
-                 'linuxqq_3.2.34-53644_arm64.deb': b'qq', 'NapCat.Shell-v4.9.44.zip.part': b'partial', 'notes.txt': b'?'}
-        for name, body in files.items():
-            (downloads / name).write_bytes(body)
-        os.symlink('/etc/passwd', downloads / 'NapCat.Shell-v1.0.0.zip')
-        report = self.apply(napcat_current=('NapCat.Shell-v4.9.43.zip', napcat.INSTALLER.filename, 'linuxqq_3.2.34-53644_arm64.deb'))
-        self.assertEqual({p.name for p in downloads.iterdir()},
-                         {'NapCat.Shell-v4.9.43.zip', napcat.INSTALLER.filename, 'linuxqq_3.2.34-53644_arm64.deb',
-                          'notes.txt', 'NapCat.Shell-v1.0.0.zip'})
-        self.assertEqual(report['reclaimed_bytes']['napcat_downloads'], len(b'old') + len(b'old installer') + len(b'partial'))
-        self.assertTrue(os.path.exists('/etc/passwd'))
+        with (patch.object(retention, 'LOG_LIMIT', 4), patch.object(Path, 'open', open_log),
+              self.assertRaisesRegex(OSError, 'read failed')):
+            retention.truncate_log(log)
+        self.assertEqual(log.read_bytes(), b'abcdefgh')
+        self.assertEqual(first.read_bytes(), b'first')
+        self.assertEqual(second.read_bytes(), b'second')
+        self.assertCountEqual(self.state.glob('kira.log*'), (log, first, second))
+
+    def test_live_rotation_defers_when_writer_appends_during_copy(self):
+        log = self.state / 'kira.log'
+        first = self.state / 'kira.log.1'
+        log.write_bytes(b'abcdefgh')
+        first.write_bytes(b'previous')
+        original_open = Path.open
+
+        class AppendingRead(io.BufferedRandom):
+            def read(self, size=-1):
+                data = super().read(size)
+                if data and self.tell() == 8:
+                    with original_open(log, 'ab', buffering=0) as writer:
+                        writer.write(b'after')
+                return data
+
+        def open_log(path, mode='r', *args, **kwargs):
+            if path == log and mode in ('rb', 'r+b'):
+                return AppendingRead(io.FileIO(path, 'r+'))
+            return original_open(path, mode, *args, **kwargs)
+
+        with patch.object(retention, 'LOG_LIMIT', 4), patch.object(Path, 'open', open_log):
+            self.assertEqual(retention.truncate_log(log), 0)
+        self.assertEqual(log.read_bytes(), b'abcdefghafter')
+        self.assertEqual(first.read_bytes(), b'previous')
+
+    def test_cache_keeps_current_packages_and_resumable_parts_only(self):
+        folder = self.snowluma / 'downloads'
+        sl, qq = snow.cache_names()
+        old = 'SnowLuma-v2.3.0-linux-x64-lite.tar.gz'
+        keep = {sl, qq + '.part', 'notes.txt'}
+        for name in keep | {old, old + '.part', 'linuxqq_3.2.34-53644_arm64.deb'}:
+            (folder / name).write_bytes(b'test')
+        report = self.apply(current=(sl, qq))
+        self.assertEqual({item.name for item in folder.iterdir()}, keep)
+        self.assertEqual(report['reclaimed_bytes']['snowluma_downloads'], 12)
+        self.assert_user_data_untouched()
+
+    def test_symlinked_cache_never_traverses_into_user_data(self):
+        folder = self.snowluma / 'downloads'
+        folder.rmdir()
+        folder.symlink_to(self.home / 'kira-core')
+        path = folder / 'linuxqq_3.2.34-53644_arm64.deb'
+        path.write_bytes(b'user')
+        self.apply(current=snow.cache_names())
+        self.assertEqual(path.read_bytes(), b'user')
 
     def test_two_panel_backups_are_kept(self):
         for index in range(4):
@@ -158,6 +181,55 @@ class RetentionTests(unittest.TestCase):
         self.assertFalse((self.root / 'root/.cache/pip/http').exists() or (self.root / 'root/.npm/_cacache/content').exists())
         self.assert_user_data_untouched()
 
+    def test_guest_tmp_drops_only_entries_untouched_for_a_week(self):
+        tmp = self.root / 'tmp'
+        old = time.time() - retention.GUEST_TMP_MAX_AGE - 3600
+        profile = tmp / 'playwright_chromiumdev_profile-AbCd12'
+        (profile / 'Default').mkdir(parents=True)
+        (profile / 'Default/Cookies').write_bytes(b'x' * 4096)
+        stale_lock = tmp / '.X99-lock'
+        stale_lock.write_text('1234\n')
+        cache = tmp / 'jieba.cache'
+        cache.write_bytes(b'dictionary')
+        busy = tmp / 'model-cache'
+        (busy / 'part').mkdir(parents=True)
+        (busy / 'part/weights.bin').write_bytes(b'w')
+        outside = self.home / 'kira-core/chat.db'
+        link = tmp / 'chat-link'
+        link.symlink_to(outside)
+        for path in (profile / 'Default/Cookies', profile / 'Default', profile, stale_lock, busy / 'part', busy, link):
+            os.utime(path, (old, old), follow_symlinks=False)
+        # The cache file and one file deep inside an old directory are recent, so both stay.
+        report = self.apply()
+        self.assertEqual(sorted(path.name for path in tmp.iterdir()), ['jieba.cache', 'model-cache'])
+        self.assertTrue((busy / 'part/weights.bin').is_file())
+        self.assertEqual(sorted(item['name'] for item in report['removed'] if item['kind'] == 'guest_tmp'),
+                         ['.X99-lock', 'chat-link', 'playwright_chromiumdev_profile-AbCd12'])
+        self.assertGreaterEqual(report['reclaimed_bytes']['guest_tmp'], 4096)
+        self.assert_user_data_untouched()
+
+    def test_guest_tmp_unlinks_special_files_and_keeps_going_past_a_failure(self):
+        tmp = self.root / 'tmp'
+        tmp.mkdir()
+        old = time.time() - retention.GUEST_TMP_MAX_AGE - 3600
+        # A FIFO takes the same non-directory path as a stale X socket (rmtree would refuse both).
+        os.mkfifo(tmp / 'X0')
+        stuck, later = tmp / 'a-stuck', tmp / 'b-later'
+        stuck.write_text('s')
+        later.write_text('l')
+        for path in (tmp / 'X0', stuck, later):
+            os.utime(path, (old, old), follow_symlinks=False)
+        real_unlink = Path.unlink
+        def unlink(path, *args, **kwargs):
+            if path.name == 'a-stuck':
+                raise PermissionError('read-only')
+            return real_unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', unlink):
+            report = self.apply()
+        self.assertEqual([path.name for path in tmp.iterdir()], ['a-stuck'])
+        self.assertIn({'kind': 'guest_tmp', 'name': 'a-stuck', 'reason': 'not removable'}, report['kept_for_review'])
+        self.assertEqual(report['errors'], [])
+
     def test_one_failing_category_does_not_stop_the_others_and_cancellation_stops_all(self):
         for index in range(4):
             path = self.state / 'panel-backups' / ('%032x' % index)
@@ -173,13 +245,13 @@ class RetentionTests(unittest.TestCase):
         self.assertTrue(json.loads((self.state / retention.REPORT).read_text())['errors'])
 
     def test_host_startup_keeps_baseline_downloads_when_nothing_is_installed(self):
-        downloads = self.napcat / 'downloads'
-        (downloads / napcat.SHELL.filename).write_bytes(b'baseline')
-        (downloads / 'NapCat.Shell-v4.18.42.zip').write_bytes(b'superseded')
+        downloads = self.snowluma / 'downloads'
+        (downloads / snow.cache_names()[0]).write_bytes(b'baseline')
+        (downloads / 'SnowLuma-v2.3.0-linux-x64-lite.tar.gz').write_bytes(b'superseded')
         with patch.object(runtime, '_cancel', self.cancel):
             runtime._apply_retention(self.home, self.root)
-        self.assertTrue((downloads / napcat.SHELL.filename).exists())
-        self.assertFalse((downloads / 'NapCat.Shell-v4.18.42.zip').exists())
+        self.assertTrue((downloads / snow.cache_names()[0]).exists())
+        self.assertFalse((downloads / 'SnowLuma-v2.3.0-linux-x64-lite.tar.gz').exists())
         with patch.object(retention, 'apply', side_effect=RuntimeError('unexpected')), patch.object(runtime, '_cancel', self.cancel):
             runtime._apply_retention(self.home, self.root)
         self.assertEqual(json.loads((self.state / retention.REPORT).read_text())['errors'][0]['error'], 'RuntimeError')

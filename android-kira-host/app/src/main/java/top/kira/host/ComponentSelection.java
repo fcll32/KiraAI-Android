@@ -13,14 +13,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
 final class ComponentSelection {
-    private static final String[] COMPONENTS = {"kira", "napcat"};
+    private static final String[] COMPONENTS = {"kira", "snowluma"};
 
     static Set<String> load(Context context) {
         Path file = selectionPath(context);
@@ -43,13 +42,7 @@ final class ComponentSelection {
                 if (enabled) selected.add(name);
                 else selected.remove(name);
             }
-            Path temporary = Files.createTempFile(directory, "components-", ".tmp");
-            try {
-                Files.write(temporary, json(selected).getBytes(StandardCharsets.UTF_8));
-                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } finally {
-                Files.deleteIfExists(temporary);
-            }
+            RuntimeFiles.publish(file, json(selected).getBytes(StandardCharsets.UTF_8), false);
             return selected;
         }
     }
@@ -68,12 +61,13 @@ final class ComponentSelection {
         Set<String> selected = new LinkedHashSet<>();
         try {
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 1024) return selected;
-            try (JsonReader entries = new JsonReader(new StringReader(new String(Files.readAllBytes(file), StandardCharsets.UTF_8)))) {
+            try (JsonReader entries = new JsonReader(new StringReader(new String(RuntimeFiles.read(file, 1024), StandardCharsets.UTF_8)))) {
                 entries.beginArray();
                 while (entries.hasNext()) {
                     if (entries.peek() != JsonToken.STRING) return new LinkedHashSet<>();
                     String entry = entries.nextString();
-                    if (!("kira".equals(entry) || "napcat".equals(entry))) return new LinkedHashSet<>();
+                    if ("napcat".equals(entry)) entry = "snowluma"; // Previous component selection key only.
+                    if (!("kira".equals(entry) || "snowluma".equals(entry))) return new LinkedHashSet<>();
                     selected.add(entry);
                 }
                 entries.endArray();
@@ -90,13 +84,8 @@ final class ComponentSelection {
         Map<String, ?> preferences = legacy.getAll();
         Set<String> result = new LinkedHashSet<>();
         if (!Boolean.FALSE.equals(preferences.get("component_kira_enabled"))) result.add("kira");
-        Object savedNapcat = preferences.get("component_napcat_enabled");
-        boolean napcat = savedNapcat instanceof Boolean ? (Boolean) savedNapcat : legacyNapcat(context, false);
-        if (napcat) result.add("napcat");
+        Object saved = preferences.get("component_napcat_enabled");
+        if (saved instanceof Boolean ? (Boolean) saved : RuntimePaths.snowLumaInstalled(context)) result.add("snowluma");
         return result;
-    }
-
-    static boolean legacyNapcat(Context context, boolean installed) {
-        return RuntimePaths.legacyNapcat(context, installed);
     }
 }

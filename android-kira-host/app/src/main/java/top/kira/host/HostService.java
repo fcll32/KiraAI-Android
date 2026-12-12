@@ -7,6 +7,9 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.os.Build;
 import android.os.FileObserver;
 import android.os.Handler;
@@ -17,7 +20,6 @@ import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 import org.json.JSONObject;
-import java.io.File;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Set;
@@ -52,6 +54,13 @@ public final class HostService extends Service {
     private volatile int generation, latestStartId;
     private String ownerToken;
     private boolean recovering;
+    // guest 的 resolv.conf 跟随默认网络：启动时取的 DNS 在切网后可能已不可达。均由 finalizationLock 保护。
+    private ConnectivityManager.NetworkCallback dnsCallback;
+    private ScheduledFuture<?> dnsPush;
+    private volatile String latestDns;
+    private static final long DNS_RETRY_MS = 5000;
+    // 普通运行才让系统在杀进程后重启服务；维护任务（备份、恢复、卸载等）被打断时不自动改成启动。
+    private volatile boolean stickyRun;
     private volatile int resourcesFinishedGeneration = -1, controlsFinishedGeneration = -1;
     private volatile int stopPendingGeneration = -1;
     private Command restartAfterStop;
@@ -69,9 +78,9 @@ public final class HostService extends Service {
         boolean valid() {
             if (resume) return "all".equals(component) && "start".equals(action);
             if (cleanup()) return true;
-            return ("kira".equals(component) || "napcat".equals(component) || "all".equals(component))
+            return ("kira".equals(component) || "snowluma".equals(component) || "all".equals(component))
                 && ("start".equals(action) || "stop".equals(action) || "restart".equals(action)
-                    || ("napcat".equals(component) && ("update".equals(action) || "install".equals(action) || "uninstall".equals(action)))
+                    || ("snowluma".equals(component) && ("update".equals(action) || "install".equals(action) || "uninstall".equals(action)))
                     || ("kira".equals(component) && ("backup".equals(action) || "restore".equals(action))));
         }
         boolean cleanup() { return "all".equals(component) && ("retry_cleanup".equals(action) || "verify_cleanup".equals(action)); }
@@ -84,7 +93,7 @@ public final class HostService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "KiraAI 与 NapCat 运行进度", NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "KiraAI 与 SnowLuma 运行进度", NotificationManager.IMPORTANCE_LOW));
         PowerManager power = getSystemService(PowerManager.class);
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, getPackageName() + ":linux-runtime");
         wakeLock.setReferenceCounted(false);
@@ -107,11 +116,11 @@ public final class HostService extends Service {
         }
         if (!command.valid() || (command.resume && RuntimeStatus.automaticStartPaused(this))) {
             if (!running && !finishing && !stopping) stopSelfResult(startId);
-            return START_NOT_STICKY;
+            return startMode();
         }
         if (recovering && (running || finishing || stopping)) {
             android.widget.Toast.makeText(this, "正在核验停止状态，请稍候", android.widget.Toast.LENGTH_SHORT).show();
-            return START_NOT_STICKY;
+            return startMode();
         }
         if (command.cleanup()) {
             RuntimeStatus.setManuallyStopped(this, true);
@@ -122,31 +131,40 @@ public final class HostService extends Service {
                 return START_NOT_STICKY;
             }
         }
-        if (command.resume && (running || stopping || finishing)) return START_NOT_STICKY;
+        if (command.resume && (running || stopping || finishing)) return startMode();
         if (stopping) {
             if (!"stop".equals(command.action)) restartAfterStop = command;
             return START_NOT_STICKY;
         }
-        if (finishing) { pending.add(command); return START_NOT_STICKY; }
+        if (finishing) { pending.add(command); return startMode(); }
         if (running) {
             pending.add(command);
             requestControlDrain();
         } else if (!"stop".equals(command.action)) {
             begin(command);
         } else stopSelfResult(startId);
-        return START_NOT_STICKY;
+        return startMode();
+    }
+
+    /**
+     * 最近一次 onStartCommand 的返回值决定进程被系统杀掉后是否重启服务。普通运行中返回
+     * START_STICKY：系统重启时 intent 为 null，按“恢复启动”处理，与用户重新打开应用相同；
+     * 手动停止过则 automaticStartPaused 会拦下。停止、维护或未运行时不重启。
+     */
+    private int startMode() {
+        return running && stickyRun && !stopping ? START_STICKY : START_NOT_STICKY;
     }
 
     private void begin(Command command) {
         synchronized (finalizationLock) {
             if (destroyed) return;
             if (running || finishing) { pending.add(command); return; }
-            JSONObject previous = RuntimeStatus.readJson(new java.io.File(RuntimeStatus.directory(this), "status.json"));
+            JSONObject previous = RuntimeStatus.readPublished(this);
             if (!command.cleanup() && RuntimeStatus.requiresCleanup(this, previous)) {
                 pending.clear();
                 restartAfterStop = null;
                 RuntimeStatus.write(this, "error", "无法确认组件进程已停止，禁止再次启动，请查看日志");
-                JSONObject value = RuntimeStatus.readJson(new java.io.File(RuntimeStatus.directory(this), "status.json"));
+                JSONObject value = RuntimeStatus.readPublished(this);
                 try { manager.notify(ERROR_ID, buildNotification(value, true)); }
                 catch (RuntimeException ignored) { }
                 stopSelfResult(latestStartId);
@@ -156,15 +174,15 @@ public final class HostService extends Service {
             final String selected;
             try {
                 Set<String> choices = ComponentSelection.persist(this, null, false);
-                if (("update".equals(command.action) && !RuntimeStatus.napcatInstalled(this, previous))
-                        || ("install".equals(command.action) && !choices.contains("napcat"))) {
+                if (("update".equals(command.action) && !RuntimePaths.snowLumaInstalled(this))
+                        || ("install".equals(command.action) && !choices.contains("snowluma"))) {
                     stopSelfResult(latestStartId);
                     return;
                 }
                 if (maintenance) choices.clear();
                 else {
                     if (!"all".equals(command.component)) choices.removeIf(name -> !name.equals(command.component));
-                    if (choices.contains("napcat") && !RuntimeStatus.napcatInstalled(this, previous)) choices.remove("napcat");
+                    if (choices.contains("snowluma") && !RuntimePaths.snowLumaInstalled(this)) choices.remove("snowluma");
                     if (choices.isEmpty()) {
                         stopSelfResult(latestStartId);
                         return;
@@ -179,6 +197,7 @@ public final class HostService extends Service {
             }
             running = true;
             recovering = command.cleanup();
+            stickyRun = !maintenance;
             stopping = false;
             final int runGeneration = ++generation;
             final String runOwner = UUID.randomUUID().toString();
@@ -191,7 +210,7 @@ public final class HostService extends Service {
             RuntimeStatus.starting(this, selected);
             manager.cancel(ERROR_ID);
             try {
-                Notice initial = notice(RuntimeStatus.readJson(new File(RuntimeStatus.directory(this), "status.json")), false);
+                Notice initial = notice(RuntimeStatus.readPublished(this), false);
                 Notification notification = buildNotification(initial, false);
                 if (Build.VERSION.SDK_INT >= 34)
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -232,7 +251,7 @@ public final class HostService extends Service {
                         RuntimeAssets.dns(this), selected, initialActions, RuntimeStatus.bootCount(this), command.resume, runOwner);
                 } catch (Throwable failure) {
                     if (!stopping && !destroyed && runGeneration == generation) {
-                        JSONObject value = RuntimeStatus.readJson(new java.io.File(RuntimeStatus.directory(this), "status.json"));
+                        JSONObject value = RuntimeStatus.readPublished(this);
                         if (!"error".equals(value.optString("state")))
                             RuntimeStatus.write(this, "error", "环境启动失败，请查看环境日志。" + failure.getClass().getSimpleName());
                         android.util.Log.e("KiraHost", "Linux host failed", failure);
@@ -244,17 +263,8 @@ public final class HostService extends Service {
         }
     }
 
-    @SuppressWarnings("deprecation") // String paths also support API 28.
     private void observeStatus() {
-        File folder = RuntimeStatus.directory(this);
-        if (folder.isDirectory() || folder.mkdirs()) {
-            statusObserver = new FileObserver(folder.getAbsolutePath(), FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
-                @Override public void onEvent(int event, String name) {
-                    if ("status.json".equals(name)) requestStatusRefresh();
-                }
-            };
-            statusObserver.startWatching();
-        }
+        statusObserver = RuntimeMonitor.watch(this, this::requestStatusRefresh);
         notifications.scheduleWithFixedDelay(this::requestStatusRefresh, NOTICE_FALLBACK_MS,
             NOTICE_FALLBACK_MS, TimeUnit.MILLISECONDS);
     }
@@ -274,7 +284,7 @@ public final class HostService extends Service {
             noticeQueued = false;
             if (!running || finishing || destroyed) return;
         }
-        JSONObject value = RuntimeStatus.readJson(new File(RuntimeStatus.directory(this), "status.json"));
+        JSONObject value = RuntimeStatus.readPublished(this);
         if (value.length() == 0) return;
         synchronized (finalizationLock) {
             if (expected != generation || !running || finishing || destroyed) return;
@@ -314,6 +324,7 @@ public final class HostService extends Service {
             if (runGeneration != generation || finishing) return;
             finishing = true;
             cancelControlRetry();
+            unwatchDns();
             if (destroyed) { running = false; return; }
         }
         boolean cleaned = true;
@@ -328,12 +339,12 @@ public final class HostService extends Service {
             if (!destroyed) {
                 try {
                     if (stopping) {
-                        JSONObject stopped = RuntimeStatus.readJson(new java.io.File(RuntimeStatus.directory(this), "status.json"));
+                        JSONObject stopped = RuntimeStatus.readPublished(this);
                         if (RuntimeStatus.hasUnsafeStop(stopped))
                             RuntimeStatus.write(this, "error", "无法确认组件进程已停止，禁止再次启动，请查看日志");
                         else RuntimeStatus.write(this, "stopped", "全部组件已停止，再次启动会接着准备");
                     }
-                    JSONObject value = RuntimeStatus.readJson(new java.io.File(RuntimeStatus.directory(this), "status.json"));
+                    JSONObject value = RuntimeStatus.readPublished(this);
                     if ("error".equals(value.optString("state")) || RuntimeStatus.hasComponentError(value)) {
                         try { manager.notify(ERROR_ID, buildNotification(value, true)); }
                         catch (RuntimeException ignored) { }
@@ -379,8 +390,67 @@ public final class HostService extends Service {
             if (expected != generation || !controlsActive()) return false;
             bridgeInvoked = true;
             requestControlDrain();
+            watchDns(expected, ownerToken);
             return true;
         }
+    }
+
+    /** 本轮运行期间监听默认网络；注册时系统会立即回调一次当前网络。须持有 finalizationLock。 */
+    private void watchDns(int runGeneration, String runOwner) {
+        unwatchDns();
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        if (manager == null) return;
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                String dns = RuntimeAssets.dns(properties);
+                // 暂时没有 DNS（断网、切换中）时保留上一组。
+                if ("[]".equals(dns)) return;
+                latestDns = dns;
+                pushDns(runGeneration, runOwner, 0);
+            }
+        };
+        try {
+            manager.registerDefaultNetworkCallback(callback, main);
+            dnsCallback = callback;
+        } catch (RuntimeException failure) {
+            android.util.Log.w("KiraHost", "Cannot follow default network DNS changes", failure);
+        }
+    }
+
+    /** 须持有 finalizationLock。 */
+    private void unwatchDns() {
+        if (dnsPush != null) { dnsPush.cancel(false); dnsPush = null; }
+        if (dnsCallback == null) return;
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (manager != null) manager.unregisterNetworkCallback(dnsCallback);
+        } catch (RuntimeException ignored) { }
+        dnsCallback = null;
+    }
+
+    /** 同一时间最多一个待推送任务；任务执行时读取最新的 DNS，所以期间的多次变化只推送一次。 */
+    private void pushDns(int runGeneration, String runOwner, long delayMs) {
+        synchronized (finalizationLock) {
+            if (runGeneration != generation || !controlsActive() || dnsCallback == null || dnsPush != null) return;
+            try { dnsPush = controls.schedule(() -> deliverDns(runGeneration, runOwner), delayMs, TimeUnit.MILLISECONDS); }
+            catch (java.util.concurrent.RejectedExecutionException ignored) { }
+        }
+    }
+
+    private void deliverDns(int runGeneration, String runOwner) {
+        synchronized (finalizationLock) {
+            dnsPush = null;
+            if (runGeneration != generation || !controlsActive() || !Python.isStarted()) return;
+        }
+        String outcome;
+        try {
+            outcome = Python.getInstance().getModule("host_runtime").callAttr("refresh_dns", latestDns, runOwner).toString();
+        } catch (Throwable failure) {
+            android.util.Log.w("KiraHost", "Cannot refresh guest DNS", failure);
+            return;
+        }
+        // 本轮还没写出第一份 resolv.conf：稍后再推，避免启动期间的切网被漏掉。
+        if ("not_ready".equals(outcome)) pushDns(runGeneration, runOwner, DNS_RETRY_MS);
     }
 
     private boolean controlsActive() {
@@ -406,9 +476,9 @@ public final class HostService extends Service {
                 try {
                     PyObject accepted = Python.getInstance().getModule("host_runtime")
                         .callAttr("control", command.component, command.action, controlOwner);
-                    if (accepted != null && "False".equals(accepted.toString())) {
+                    if (accepted != null && !accepted.toBoolean()) {
                         if (!"stop".equals(command.action)) {
-                            JSONObject status = RuntimeStatus.readJson(new File(RuntimeStatus.directory(this), "status.json"));
+                            JSONObject status = RuntimeStatus.readPublished(this);
                             if (status.optInt("pid", -1) == android.os.Process.myPid() && RuntimeStatus.hasUnsafeStop(status)) {
                                 reportControlFailure(controlGeneration);
                                 continue;
@@ -566,12 +636,20 @@ public final class HostService extends Service {
                     // Repeat across the asset-to-Python handoff so an early stop is kept.
                     for (int attempt = 0; attempt < 300 && running && stopGeneration == generation; attempt++) {
                         try {
-                            if (Python.isStarted()) Python.getInstance().getModule("host_runtime").callAttr("stop", explicit, stopOwner);
-                            Thread.sleep(200);
-                        } catch (InterruptedException interrupted) {
+                            if (Python.isStarted()) {
+                                PyObject accepted = Python.getInstance().getModule("host_runtime")
+                                    .callAttr("stop", explicit, stopOwner);
+                                if (accepted != null && accepted.toBoolean()) return;
+                            }
+                        } catch (RuntimeException failure) {
+                            android.util.Log.w("KiraHost", "Stop request failed", failure);
+                        }
+                        // Bridge startup and temporary failures both use the same retry delay.
+                        try { Thread.sleep(200); }
+                        catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             return;
-                        } catch (Throwable failure) { android.util.Log.w("KiraHost", "Stop request failed", failure); }
+                        }
                     }
                 } finally { main.post(() -> stopCompleted(stopGeneration)); }
             }, "kira-host-stop").start();
@@ -591,6 +669,7 @@ public final class HostService extends Service {
     @Override public void onDestroy() {
         synchronized (finalizationLock) {
             destroyed = true;
+            unwatchDns();
             stopRuntime(false);
             if (statusObserver != null) statusObserver.stopWatching();
             notifications.shutdownNow();

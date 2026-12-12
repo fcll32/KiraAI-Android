@@ -16,11 +16,6 @@ final class RuntimePaths {
     private static final String LEGACY = "kira-linux";
     private static final String ROOT_NAME = "rootfs-[0-9a-f]{16}";
     private static final String ROOT_LOCATION = "(" + RUNTIME + "|" + LEGACY + ")/" + ROOT_NAME;
-    private static final String NAPCAT_PROGRAM = "root/Napcat";
-    private static final String QQ_PROGRAM = NAPCAT_PROGRAM + "/opt/QQ";
-    private static final String NAPCAT_CODE = QQ_PROGRAM + "/resources/app/app_launcher/napcat";
-    private static final String NAPCAT_CONFIG = NAPCAT_CODE + "/config/webui.json";
-
     static File directory(Context context) { return new File(context.getFilesDir(), RUNTIME); }
 
     static File privateChild(File directory, String relative) {
@@ -65,33 +60,50 @@ final class RuntimePaths {
         return verified;
     }
 
-    static boolean legacyNapcat(Context context, boolean installed) {
-        for (File root : readableRoots(context)) {
-            if (!installed && (present(root, NAPCAT_PROGRAM, false) || present(root, "root/.config/QQ", false))) return true;
-            if (installed && Files.notExists(new File(root, ".napcat-host-pending.json").toPath(), LinkOption.NOFOLLOW_LINKS)
-                    && present(root, QQ_PROGRAM + "/qq", true)
-                    && present(root, QQ_PROGRAM + "/resources/app/loadNapCat.js", true)
-                    && present(root, NAPCAT_CODE + "/napcat.mjs", true)) return true;
-        }
+    static boolean snowLumaInstalled(Context context) {
+        String arch = System.getProperty("os.arch", "");
+        for (File root : readableRoots(context)) if (snowLumaInstalledIn(root, arch)) return true;
         return false;
     }
 
-    static File napcatConfig(Context context, JSONObject state) {
-        String relative = state.optString("rootfs");
-        if (!relative.matches(ROOT_LOCATION)) return null;
-        File root = privateChild(context.getFilesDir(), relative);
-        if (root == null || !readableRoots(context).contains(root)) return null;
-        JSONObject paths = state.optJSONObject("paths");
-        String expected = relative + "/" + NAPCAT_CONFIG;
-        if (paths != null && !expected.equals(paths.optString("napcat_config"))) return null;
-        if (paths == null && !NAPCAT_CONFIG.equals(RuntimeStatus.component(state, "napcat").optString("config_path"))) return null;
-        return privateChild(root, NAPCAT_CONFIG);
+    static boolean snowLumaInstalledIn(File root, String arch) {
+        String platform = switch (arch) {
+            case "aarch64", "arm64" -> "arm64";
+            case "x86_64", "amd64" -> "x64";
+            default -> null;
+        };
+        if (platform == null) return false;
+        File program = privateChild(root, "opt/SnowLuma");
+        // Only the runtime worker may move a verified copy back into place.
+        if (program != null && Files.notExists(program.toPath(), LinkOption.NOFOLLOW_LINKS))
+            program = privateChild(root, "opt/SnowLuma.previous");
+        if (program == null || !Files.isDirectory(program.toPath(), LinkOption.NOFOLLOW_LINKS)
+                || !bridgeLink(program, "config") || !bridgeLink(program, "logs")) return false;
+        File marker = privateChild(program, ".kira-snowluma.json");
+        if (marker == null || !Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)
+                || marker.length() > 1024) return false;
+        JSONObject installed = RuntimeStatus.readJson(marker);
+        return installed.length() == 2 && "v2.4.3".equals(installed.optString("version"))
+            && "3.2.36-55123".equals(installed.optString("qq_version"))
+            && present(program, "index.mjs") && present(program, "check-node-version.cjs")
+            && present(program, "client/index.html")
+            && present(program, "native/snowluma-linux-" + platform + ".node")
+            && present(program, "native/snowluma-linux-" + platform + ".so")
+            && present(program, "native/websocket-linux-" + platform + ".node")
+            && present(root, "opt/QQ/qq") && present(root, "usr/share/novnc/vnc.html");
     }
 
-    private static boolean present(File root, String relative, boolean regular) {
+    private static boolean bridgeLink(File program, String name) {
+        // The guest-absolute target is resolved inside PRoot, never by Android.
+        try {
+            return ("/run/kira-host/snowluma/" + name).equals(
+                Files.readSymbolicLink(new File(program, name).toPath()).toString());
+        } catch (IOException error) { return false; }
+    }
+
+    private static boolean present(File root, String relative) {
         File file = privateChild(root, relative);
         if (file == null) return false;
-        return regular ? Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) && file.length() > 0
-            : Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS);
+        return Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) && file.length() > 0;
     }
 }

@@ -67,7 +67,9 @@ class VerifyApkTests(unittest.TestCase):
             'frontendArtifact': {'sha256': sha(frontend), 'size': len(frontend)},
             'pipArtifact': {'filename': 'pip.whl', 'sha256': sha(wheel), 'size': len(wheel)},
         }
-        self.assets = {'assets/official-kira-seed.zip': self.seed}
+        self.modules = {p.name + 'c': b'module' for p in (HOST / 'runtime').glob('*.py')}
+        self.assets = {'assets/official-kira-seed.zip': self.seed,
+                       'assets/chaquopy/app.imy': archive_bytes(self.modules)}
         for abi in ('arm64-v8a', 'x86_64'):
             section = {'nativeSHA': {name: sha(elf(name, abi)) for name in PREPARED_LIBRARIES}}
             for key in ('rootfsArtifact', 'nodeArtifact'):
@@ -100,6 +102,24 @@ class VerifyApkTests(unittest.TestCase):
         path = self.home / 'candidate.apk'
         path.write_bytes(archive_bytes(files))
         return path
+
+    def test_obsolete_bridge_icon_is_rejected(self):
+        apk = self.apk(overrides={'res/drawable-nodpi-v4/official_napcat.png': b'old'})
+        with self.assertRaisesRegex(ValueError, 'Obsolete QQ bridge drawable'):
+            verifier.verify(apk, ['arm64-v8a'])
+
+    def test_host_must_package_only_the_new_bridge(self):
+        for files in ({}, {'napcat_runtime.py': b'old'}, {'snowluma_runtime.pyc': b'new', 'napcat_runtime.pyc': b'old'}):
+            with self.subTest(files=files), self.assertRaisesRegex(ValueError, 'Unexpected QQ bridge'):
+                apk = self.apk(overrides={'assets/chaquopy/app.imy': archive_bytes({'host_runtime.py': b'host', **files})})
+                verifier.verify(apk, ['arm64-v8a'])
+
+    def test_nested_file_does_not_satisfy_top_level_dependency(self):
+        modules = dict(self.modules)
+        modules['other/runtime_records.pyc'] = modules.pop('runtime_records.pyc')
+        apk = self.apk(overrides={'assets/chaquopy/app.imy': archive_bytes(modules)})
+        with self.assertRaisesRegex(ValueError, 'Missing runtime modules: runtime_records'):
+            verifier.verify(apk, ['arm64-v8a'])
 
     def test_standard_profile_matches_trusted_host_library_contract(self):
         profile = json.loads(verifier.NATIVE_PROFILES.read_text())['modes'][verifier.DEFAULT_HOST_MODE]

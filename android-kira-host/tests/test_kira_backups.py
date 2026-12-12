@@ -28,7 +28,8 @@ class KiraBackupTests(unittest.TestCase):
 
     def archive(self, path, unsafe=False):
         with tarfile.open(path, 'w') as archive:
-            for name, body in [('opt/KiraAI/main.py', b'original program'), ('var/lib/kira/chat.db', b'user data')]:
+            files = [('opt/KiraAI/' + name, b'original program') for name in backups.RESTORE_REQUIRED]
+            for name, body in [*files, ('var/lib/kira/chat.db', b'user data')]:
                 info = tarfile.TarInfo(name)
                 info.size = len(body)
                 archive.addfile(info, io.BytesIO(body))
@@ -136,6 +137,21 @@ class KiraBackupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             backups.finalize_backup(self.folder, self.name(4), self.cancel)
         self.assertEqual(outside.read_bytes(), before)
+
+    def test_cancellation_after_publication_preserves_all_archives_and_reports_success(self):
+        self.complete(1)
+        self.complete(2)
+        write_record = backups._write_record
+        def publish_then_cancel(path, record):
+            write_record(path, record)
+            self.cancel.set()
+        with patch.object(backups, '_write_record', side_effect=publish_then_cancel):
+            record, warnings = self.complete(3)
+        self.assertEqual(record['state'], 'complete')
+        self.assertTrue(warnings)
+        for number in (1, 2, 3):
+            self.assertTrue((self.folder / self.name(number)).is_file())
+            self.assertTrue((self.folder / (self.name(number) + '.json')).is_file())
 
     def test_retirement_failure_keeps_new_backup_and_reports_warning(self):
         self.complete(1); self.complete(2)

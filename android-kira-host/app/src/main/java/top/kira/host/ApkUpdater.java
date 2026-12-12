@@ -180,7 +180,7 @@ final class ApkUpdater {
         LinearLayout ticket = new LinearLayout(activity);
         ticket.setOrientation(LinearLayout.VERTICAL);
         ticket.setPadding(dp(18), dp(16), dp(18), dp(16));
-        GradientDrawable background = ShellTheme.gradient(activity,ShellTheme.SURFACE,ShellTheme.LILAC_SOFT,24,ShellTheme.LINE);
+        GradientDrawable background = ShellTheme.surface(activity,ShellTheme.SURFACE,24,ShellTheme.LINE);
         ticket.setBackground(background);
         LinearLayout details = new LinearLayout(activity);
         details.setGravity(Gravity.CENTER_VERTICAL);

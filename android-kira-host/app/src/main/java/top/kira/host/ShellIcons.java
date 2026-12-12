@@ -13,19 +13,21 @@ import android.graphics.Shader;
 import android.util.SparseArray;
 import android.view.View;
 
-/** Jelly tiles with rounded white glyphs, sharing one silhouette with the official component icons. */
+/** Jelly tiles with rounded white glyphs, sharing one silhouette with the Kira icon. */
 final class ShellIcons {
     static final int ENVIRONMENT=0, CORE=1, BRIDGE=2, KEY=3, REFRESH=4, BACKUP=5,
         UPDATE=6, PACKAGE=7, LOG=8, TERMINAL=9, BATTERY=10, SETTINGS=11, ABOUT=12,
         MENU=13, CLOSE=14, CONNECT=15, DEVICE=16, HERO=17, UNINSTALL=18;
-    private static final int WHITE=0xFFFFFFFF, INK=0xFF5A4263, GOLD=0xFFFFCB7A;
-    private static final int[] ROSE={0xFFF9A6CA,0xFFE0669F}, LILAC={0xFFC5ABF7,0xFF8F70DC},
-        PEACH={0xFFFDB59B,0xFFEC7B8D};
-    /** Every tile and both official icons use this rounded square inside a 64-unit box. */
+    private static final int WHITE=0xFFFFFFFF, INK=0xFF414365, GOLD=0xFFFFCB7A;
+    private static final int[] LAVENDER={0xFFC8C1FF,0xFF8376DB}, SKY={0xFFA9DDFF,0xFF529DDA},
+        PERIWINKLE={0xFFB4D4FF,0xFF778EE2},
+        CORAL={ShellTheme.BLOOM_CORAL,0xFFE76779}, MINT={0xFF95E6CC,0xFF34A998},
+        APRICOT={0xFFFFD897,0xFFEA9042};
+    /** Every tile and the Kira icon use this rounded square inside a 64-unit box. */
     private static final float EDGE=5f, CORNER=12f;
     private static final SparseArray<Bitmap> CACHE=new SparseArray<>();
     private static final Paint BLIT=new Paint(Paint.FILTER_BITMAP_FLAG);
-    private static volatile Bitmap kiraIcon, napcatIcon;
+    private static volatile Bitmap kiraIcon;
 
     /** Canvas callers initialize once; original artwork stays untinted inside rounded corners. */
     static synchronized void initialize(Context context) {
@@ -33,7 +35,6 @@ final class ShellIcons {
         options.inScaled=false;
         options.inSampleSize=4;
         if(kiraIcon==null) kiraIcon=BitmapFactory.decodeResource(context.getResources(),R.drawable.official_kira,options);
-        if(napcatIcon==null) napcatIcon=BitmapFactory.decodeResource(context.getResources(),R.drawable.official_napcat,options);
     }
 
     static View view(Context context,int kind) {
@@ -95,11 +96,25 @@ final class ShellIcons {
         p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
         RectF box=new RectF(EDGE,EDGE,64-EDGE,64-EDGE);
         switch(kind) {
-            case CORE:case BRIDGE:official(c,kind,p,path,box);return;
+            case CORE:official(c,p,path,box);return;
+            case BRIDGE:
+                tile(c,p,box,SKY);
+                stroke(p,WHITE,3.4f);
+                // 雪花沿用正式版果冻图标的亮边和圆角。
+                c.save();
+                c.translate(32,32);
+                for (int i=0;i<6;i++) {
+                    c.drawLine(0,0,0,-17,p);
+                    c.drawLine(0,-9,-4,-13,p);
+                    c.drawLine(0,-9,4,-13,p);
+                    c.rotate(60);
+                }
+                c.restore();
+                return;
             case MENU:
-                // 三道圆头横线，中间一道收短并带一颗玫红圆点。
+                // 三道圆头横线，中间一道收短并带一颗蓝紫圆点。
                 stroke(p,INK,5f);c.drawLine(16,21,48,21,p);c.drawLine(16,32,37,32,p);c.drawLine(16,43,48,43,p);
-                fill(p,ShellTheme.PRIMARY);c.drawCircle(46.2f,32,2.9f,p);return;
+                fill(p,CORAL[1]);c.drawCircle(46.2f,32,2.9f,p);return;
             case CLOSE:
                 stroke(p,INK,4.4f);c.drawLine(23.5f,23.5f,40.5f,40.5f,p);c.drawLine(40.5f,23.5f,23.5f,40.5f,p);return;
             case HERO:hero(c,p,path);return;
@@ -107,7 +122,7 @@ final class ShellIcons {
         }
         tile(c,p,box,palette(kind));
         switch(kind) {
-            case ENVIRONMENT:cloud(c,p,ROSE[1]);sparkle(c,p,path,46.5f,19.5f,4.2f,WHITE);break;
+            case ENVIRONMENT:cloud(c,p,LAVENDER[1]);sparkle(c,p,path,46.5f,19.5f,4.2f,WHITE);break;
             case KEY:
                 c.save();c.rotate(-40,32,32);
                 stroke(p,WHITE,4.2f);c.drawCircle(22.5f,32,6.8f,p);c.drawLine(29.6f,32,48,32,p);
@@ -182,11 +197,25 @@ final class ShellIcons {
 
     private static int[] palette(int kind) {
         switch(kind) {
-            case KEY:case SETTINGS:case TERMINAL:return LILAC;
-            case UPDATE:case PACKAGE:case BATTERY:case ABOUT:
-            case REFRESH:case CONNECT:case LOG:case DEVICE:case UNINSTALL:return PEACH;
-            default:return ROSE;
+            case KEY:case BACKUP:case LOG:return APRICOT;
+            case CORE:case DEVICE:case UNINSTALL:return CORAL;
+            case REFRESH:case BATTERY:case PACKAGE:return MINT;
+            case BRIDGE:case TERMINAL:case CONNECT:return SKY;
+            case UPDATE:case SETTINGS:case ABOUT:return PERIWINKLE;
+            default:return LAVENDER;
         }
+    }
+
+    // 图标的浅色端用于卡片右侧反光，箭头使用同色系的深色。
+    static int highlight(int kind) { return palette(kind)[0]; }
+
+    static int ink(int kind) {
+        int[] colors = palette(kind);
+        if (colors == CORAL) return ShellTheme.CORAL_INK;
+        if (colors == MINT) return ShellTheme.MINT_INK;
+        if (colors == APRICOT) return ShellTheme.APRICOT_INK;
+        if (colors == SKY) return ShellTheme.SKY_INK;
+        return ShellTheme.ACCENT;
     }
 
     /** Coloured jelly square: soft contact shadow, vertical gradient, top gloss and a light rim. */
@@ -213,14 +242,12 @@ final class ShellIcons {
         p.setShader(null);
     }
 
-    /** Official artwork is only masked: Kira loses its black JPEG corners, NapCat its uneven outer frame line. */
-    private static void official(Canvas c,int kind,Paint p,Path path,RectF box) {
-        Bitmap icon=kind==CORE?kiraIcon:napcatIcon;
+    /** Mask the black corners of the official Kira JPEG. */
+    private static void official(Canvas c,Paint p,Path path,RectF box) {
+        Bitmap icon=kiraIcon;
         if(icon==null) return;
-        shadow(c,p,box,kind==CORE?0xFFD0527A:ShellTheme.SHADE);
-        int w=icon.getWidth(),h=icon.getHeight();
-        Rect source=kind==CORE?new Rect(0,0,w,h)
-            :new Rect(Math.round(w*.0674f),Math.round(h*.0664f),Math.round(w*.9326f),Math.round(h*.9316f));
+        shadow(c,p,box,0xFF7978BF);
+        Rect source=new Rect(0,0,icon.getWidth(),icon.getHeight());
         int saved=c.save();
         path.reset();path.addRoundRect(box,CORNER,CORNER,Path.Direction.CW);
         c.clipPath(path);
@@ -230,18 +257,18 @@ final class ShellIcons {
         rim(c,p,box,0x8CFFFFFF);
     }
 
-    /** Large status piece: a tilted cloud tile floating in a rose glow with three small stars. */
+    /** Large status piece: a tilted cloud tile floating in a lavender glow with three small stars. */
     private static void hero(Canvas c,Paint p,Path path) {
         p.setStyle(Paint.Style.FILL);p.setColor(WHITE);
-        p.setShader(new android.graphics.RadialGradient(32,35,29,new int[]{0x59F08DBB,0x26A98BEA,0x00A98BEA},
+        p.setShader(new android.graphics.RadialGradient(32,35,29,new int[]{0x59ACA4F7,0x2680C3F7,0x0080C3F7},
             new float[]{0f,.62f,1f},Shader.TileMode.CLAMP));
         c.drawCircle(32,35,29,p);p.setShader(null);
         c.save();c.rotate(-8,32,34);c.scale(.78f,.78f,32,34);
         RectF box=new RectF(EDGE,EDGE+2,64-EDGE,66-EDGE);
-        tile(c,p,box,ROSE);
-        c.translate(0,2);cloud(c,p,ROSE[1]);
+        tile(c,p,box,LAVENDER);
+        c.translate(0,2);cloud(c,p,LAVENDER[1]);
         c.restore();
-        sparkle(c,p,path,53.5f,13.5f,6.2f,GOLD);sparkle(c,p,path,9.5f,50.5f,4f,0xFFB79CF2);sparkle(c,p,path,57,45,2.6f,GOLD);
+        sparkle(c,p,path,53.5f,13.5f,6.2f,GOLD);sparkle(c,p,path,9.5f,50.5f,4f,MINT[1]);sparkle(c,p,path,57,45,3f,CORAL[1]);
     }
 
     private static void cloud(Canvas c,Paint p,int lights) {

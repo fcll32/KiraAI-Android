@@ -9,6 +9,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 NATIVE_PROFILES = HERE / 'apk-native-profiles.json'
+HOST_SOURCES = HERE / 'runtime'
 DEFAULT_HOST_MODE = 'chaquopy-3.11-v1'
 
 
@@ -74,6 +75,23 @@ def verify(apk, expected_abis=None, host_mode=DEFAULT_HOST_MODE):
             missing = ['lib/' + abi + '/' + name for name in names if 'lib/' + abi + '/' + name not in files]
             if missing:
                 raise ValueError('Missing required native libraries: ' + ', '.join(missing))
+        # Chaquopy packages the host separately from the unmodified upstream seed.
+        if any(Path(name).stem == 'official_napcat' for name in files):
+            raise ValueError('Obsolete QQ bridge drawable in APK')
+        payload = 'assets/chaquopy/app.imy'
+        if payload not in files:
+            raise ValueError('Missing Chaquopy host payload')
+        with zipfile.ZipFile(io.BytesIO(package.read(payload))) as host:
+            if host.testzip() is not None:
+                raise ValueError('Invalid Chaquopy module CRC')
+            modules = {Path(name).stem for name in host.namelist()
+                       if '/' not in name and name.endswith(('.py', '.pyc'))}
+            if any(Path(name).stem == 'napcat_runtime' for name in host.namelist()) or not {
+                    'host_runtime', 'snowluma_runtime'} <= modules:
+                raise ValueError('Unexpected QQ bridge in Chaquopy host payload')
+            expected = {p.stem for p in HOST_SOURCES.glob('*.py')}
+            if not expected or expected - modules:
+                raise ValueError('Missing runtime modules: ' + ', '.join(sorted(expected - modules)))
         seed = package.read('assets/official-kira-seed.zip')
         record = manifest['officialSeed']
         if checksum(seed) != record['sha256'] or len(seed) != record['size']:

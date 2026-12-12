@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application android:label="KiraAI" android:icon="@mipmap/host_launcher" android:theme="@style/HostTheme"
         android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -23,8 +24,15 @@
         <service android:name="top.kira.host.HostService" android:exported="false"
             android:process=":host_runtime" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-started local Kira and NapCat Linux processes with visible preparation progress and component stop actions" />
+                android:value="User-started local Kira and SnowLuma Linux processes with visible preparation progress and component stop actions" />
         </service>
+        <!-- 开机或应用更新后按“打开应用时”的同样条件恢复运行；手动停止过则不启动。 -->
+        <receiver android:name="top.kira.host.HostBootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <provider android:name="top.kira.host.UpdateApkProvider"
             android:authorities="${applicationId}.hostupdates" android:exported="false"
             android:grantUriPermissions="true" />

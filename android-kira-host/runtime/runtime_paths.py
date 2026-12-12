@@ -19,16 +19,12 @@ KIRA_VENV = KIRA_PROGRAM + '/venv'
 KIRA_DATA = '/var/lib/kira'
 HOST_STATE = '/run/kira-host'
 GUEST_SHM = '/dev/shm'
-NAPCAT_PROGRAM = '/root/Napcat'
-NAPCAT_QQ = NAPCAT_PROGRAM + '/opt/QQ'
-NAPCAT_CODE = NAPCAT_QQ + '/resources/app/app_launcher/napcat'
-NAPCAT_DATA = '/root/.config/QQ'
-NAPCAT_CONFIG = NAPCAT_CODE + '/config/webui.json'
-NAPCAT_PENDING = '/.napcat-host-pending.json'
+SNOWLUMA_PROGRAM = '/opt/SnowLuma'
 
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 _GENERATION = re.compile(r'rootfs-[0-9a-f]{16}')
-_STATE_LOCATIONS = (KIRA_PROGRAM, KIRA_DATA, NAPCAT_PROGRAM, NAPCAT_DATA, NAPCAT_PENDING)
+_STATE_LOCATIONS = (KIRA_PROGRAM, KIRA_DATA, SNOWLUMA_PROGRAM, SNOWLUMA_PROGRAM + '.previous',
+                    '/root/Napcat', '/root/.config/QQ', '/.napcat-host-pending.json')  # Preserve old bases.
 
 
 class BaseSelectionError(ValueError):
@@ -98,10 +94,11 @@ class RuntimePaths:
         return str(PurePosixPath(HOST_STATE, *relative.parts))
 
     def status_paths(self):
-        paths = {'kira_program': KIRA_PROGRAM, 'napcat_program': NAPCAT_PROGRAM,
-                 'napcat_data': NAPCAT_DATA, 'napcat_config': NAPCAT_CONFIG}
+        paths = {'kira_program': KIRA_PROGRAM, 'snowluma_program': SNOWLUMA_PROGRAM}
         # These identities are lexical. Each actual reader checks confinement.
         return {'kira_data': self.data.relative_to(self.home).as_posix(),
+                'snowluma_config': RUNTIME_DIR + '/snowluma/config',
+                'qq_data': RUNTIME_DIR + '/snowluma/qq-home',
                 **{key: (self.root / guest[1:]).relative_to(self.home).as_posix() for key, guest in paths.items()}}
 
 

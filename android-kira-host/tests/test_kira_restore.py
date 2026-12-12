@@ -77,12 +77,12 @@ class KiraRestoreTests(unittest.TestCase):
             record, _ = backups.finalize_backup(self.folder, name, self.cancel)
         return name, record['sha256']
 
-    def forged(self, number, extra):
+    def forged(self, number, extra=(), *, program=REQUIRED):
         """An archive with a matching completion record whose content never passed inspection."""
         name = self.name(number)
         path = self.folder / name
         with tarfile.open(path, 'w') as archive:
-            self.members(archive, extra=extra)
+            self.members(archive, extra=extra, program=program)
         info = path.stat()
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         (self.folder / (name + '.json')).write_text(json.dumps({
@@ -194,14 +194,53 @@ class KiraRestoreTests(unittest.TestCase):
                     self.restore(name, digest)
                 self.assert_untouched(before)
 
+    def test_invalid_new_backup_cannot_displace_a_restorable_one(self):
+        first, _ = self.backup(1)
+        second, _ = self.backup(2)
+        for number, changes in enumerate((
+            {'program': {'main.py': b'incomplete'}},
+            {'program': {**REQUIRED, 'venv/bin/python': b'wrong base'}},
+            {'extra': [self.link('var/lib/kira/plugins/bad', '../../outside')]},
+        ), 3):
+            with self.subTest(number=number):
+                with self.assertRaises(ValueError):
+                    self.backup(number, **changes)
+                for name in (first, second):
+                    self.assertTrue((self.folder / name).is_file())
+                self.assertFalse((self.folder / self.name(number)).exists())
+
+    def test_old_receipt_for_unrestorable_archive_does_not_displace_a_good_one(self):
+        first, _ = self.backup(1)
+        bad, _ = self.forged(2, [self.link('var/lib/kira/invalid', '/etc/passwd')])
+        self.backup(3)
+        self.assertTrue((self.folder / bad).is_file())
+        self.assertTrue((self.folder / first).is_file())
+
+    def test_old_copy_cleanup_failure_does_not_undo_completed_restore(self):
+        first, digest = self.backup(1)
+        previous = self.home / self.restore(first, digest)['previous']
+        newer, digest = self.backup(2, data={'chat.db': b'latest'})
+        remove = backups._remove_tree
+        def locked(path):
+            if path == previous:
+                raise PermissionError('old copy busy')
+            remove(path)
+        self.request(filename=newer, sha256=digest)
+        with patch.object(backups, '_remove_tree', side_effect=locked):
+            published = self.host_restore()
+        self.assertTrue(previous.is_dir())
+        self.assertEqual((self.data / 'chat.db').read_bytes(), b'latest')
+        self.assertEqual(published.call_args.kwargs['restored'], 'backups/' + newer)
+        self.assertIn('清理', published.call_args.args[2])
+
     def test_incomplete_program_and_bundled_environment_are_refused(self):
         before = self.snapshot()
         partial = {key: value for key, value in REQUIRED.items() if key != 'core/launcher.py'}
-        name, digest = self.backup(1, program=partial)
+        name, digest = self.forged(1, program=partial)
         with self.assertRaisesRegex(ValueError, 'complete Kira program'):
             self.restore(name, digest)
         self.assert_untouched(before)
-        name, digest = self.backup(2, program={**REQUIRED, 'venv/bin/python': b'stale'})
+        name, digest = self.forged(2, program={**REQUIRED, 'venv/bin/python': b'stale'})
         with self.assertRaisesRegex(ValueError, 'Python environment'):
             self.restore(name, digest)
         self.assert_untouched(before)
@@ -271,6 +310,43 @@ class KiraRestoreTests(unittest.TestCase):
                 self.assertEqual(backups.recover_restore(self.home), 'rolled_back')
                 self.assert_untouched(before)
                 self.assertEqual(backups.recover_restore(self.home), 'none')
+
+    def test_missing_staging_tree_does_not_retire_live_data(self):
+        name, digest = self.backup(1)
+        before = self.snapshot()
+        # The app died before the first rename. The staged data then became unavailable.
+        with patch.object(backups, '_move', side_effect=Killed()), \
+                patch.object(backups, 'recover_restore', return_value='none'), self.assertRaises(Killed):
+            self.restore(name, digest)
+        stage = next(self.work.glob('stage-*'))
+        (stage / 'data').rename(stage / 'displaced')
+        with self.assertRaises(ValueError):
+            backups.recover_restore(self.home)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue((stage / 'displaced/chat.db').is_file())
+        (stage / 'displaced').rename(stage / 'data')
+        self.assertEqual(backups.recover_restore(self.home), 'rolled_back')
+        self.assert_untouched(before)
+
+    def test_missing_original_stops_rollback_before_any_tree_is_removed(self):
+        name, digest = self.backup(1)
+        rename = os.rename
+        def pause(source, target):
+            if target == self.data:
+                raise Killed()
+            rename(source, target)
+        with patch.object(backups.os, 'rename', pause), patch.object(backups, 'recover_restore', return_value='none'), \
+                self.assertRaises(Killed):
+            self.restore(name, digest)
+        previous = next(self.work.glob('previous-*'))
+        (previous / 'program').rename(previous / 'displaced')
+        with self.assertRaises(ValueError):
+            backups.recover_restore(self.home)
+        self.assertTrue((self.program / 'main.py').is_file())
+        self.assertTrue((previous / 'data/chat.db').is_file())
+        (previous / 'displaced').rename(previous / 'program')
+        self.assertEqual(backups.recover_restore(self.home), 'rolled_back')
+        self.assertEqual((self.program / 'main.py').read_bytes(), b'current main')
 
     def test_a_process_killed_after_both_trees_arrived_is_completed_on_the_next_start(self):
         name, digest = self.backup(1)
@@ -379,7 +455,7 @@ class KiraRestoreTests(unittest.TestCase):
 
     def test_only_kira_accepts_the_restore_action(self):
         with self.assertRaisesRegex(ValueError, 'Only Kira'):
-            runtime.control('napcat', 'restore')
+            runtime.control('snowluma', 'restore')
         with self.assertRaisesRegex(ValueError, 'Only Kira'):
             runtime.control('all', 'restore')
 

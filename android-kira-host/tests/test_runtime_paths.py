@@ -11,9 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
 
 import host_runtime
 from linux_installer import Artifact, InstallationCancelled
-import napcat_runtime
-from runtime_paths import (BASE_BINDING, KIRA_DATA, KIRA_PROGRAM, KIRA_REQUIREMENTS, KIRA_VENV, NAPCAT_CODE,
-                           NAPCAT_CONFIG, NAPCAT_DATA, PREFLIGHT_REPORT, ROOT_MARKER, BaseSelectionError,
+from runtime_paths import (BASE_BINDING, KIRA_DATA, KIRA_PROGRAM, KIRA_REQUIREMENTS, KIRA_VENV,
+                           PREFLIGHT_REPORT, ROOT_MARKER, BaseSelectionError,
                            RuntimePaths, choose_base, readable_generations)
 
 
@@ -47,9 +46,8 @@ class RuntimePathsTests(unittest.TestCase):
         self.put(paths.from_guest(KIRA_PROGRAM + '/core/config/default.py'), b'VERSION = "v9.1.2"\n')
         self.put(paths.from_guest(KIRA_VENV + '/pyvenv.cfg'), b'version = 3.11.17\n')
         self.put(paths.from_guest(KIRA_DATA + '/webui.json'), b'{"access_token":"private-fixture-value"}')
-        self.put(paths.from_guest(NAPCAT_CONFIG), b'{"token":"napcat-private-fixture-value"}')
-        self.put(paths.from_guest(NAPCAT_CODE + '/napcat.mjs'), b'const v="4.18.42"||"1.0.0-dev";')
-        self.put(paths.from_guest(NAPCAT_DATA + '/history'), b'private-qq-data')
+        self.put(paths.state / 'snowluma/config/settings.json', b'{"token":"private-fixture-value"}')
+        self.put(paths.state / 'snowluma/qq-home/history', b'private-qq-data')
         return paths
 
     def test_legacy_base_wins_over_empty_same_digest_base_and_readers_follow_it(self):
@@ -62,16 +60,10 @@ class RuntimePathsTests(unittest.TestCase):
         self.assertEqual(readable_generations(self.home), (legacy,))
         self.assertEqual(host_runtime._requirements_digest(paths.from_guest(KIRA_PROGRAM)),
                          hashlib.sha256(b'fixture-pkg~=2.1\n').hexdigest())
-        self.assertEqual(napcat_runtime.metadata(legacy)['version'], 'v4.18.42')
-        self.assertEqual(napcat_runtime.token_path(legacy), paths.from_guest(NAPCAT_CONFIG))
-        napcat_runtime.configure_local(legacy)
-        self.assertEqual(json.loads(paths.from_guest(NAPCAT_CONFIG).read_text())['token'], 'napcat-private-fixture-value')
-        self.assertEqual(napcat_runtime._backup(legacy, self.paths.state / 'napcat', host_runtime._cancel)
-                         .joinpath('qq-data/history').read_bytes(), b'private-qq-data')
         argv = host_runtime._guest_argv(self.home, legacy, self.home, host_runtime._official_command(), 'test-run')
         self.assertEqual(argv[argv.index('-r') + 1], str(legacy))
         self.assertIn(str(paths.data) + ':' + KIRA_DATA, argv)
-        self.assertEqual(paths.status_paths()['napcat_config'], paths.from_guest(NAPCAT_CONFIG).relative_to(self.home).as_posix())
+        self.assertEqual(paths.status_paths()['snowluma_config'], 'linux-runtime/snowluma/config')
 
     def test_base_change_blocks_before_download_even_when_new_base_is_already_cached(self):
         original = self.generation(self.old)
@@ -132,8 +124,8 @@ class RuntimePathsTests(unittest.TestCase):
 
     def test_host_state_paths_cannot_escape_or_be_confused_with_prefix_siblings(self):
         paths = RuntimePaths(self.home, self.generation(self.old))
-        self.assertEqual(paths.from_guest('/run/kira-host/napcat/attempts/a'),
-                         self.paths.state / 'napcat/attempts/a')
+        self.assertEqual(paths.from_guest('/run/kira-host/snowluma/downloads/a'),
+                         self.paths.state / 'snowluma/downloads/a')
         self.assertEqual(paths.from_guest('/run/kira-host-sibling/a'),
                          paths.root / 'run/kira-host-sibling/a')
         with self.assertRaises(ValueError):

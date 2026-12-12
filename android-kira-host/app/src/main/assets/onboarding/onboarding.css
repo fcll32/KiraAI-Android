@@ -1,18 +1,20 @@
-/* 与原生界面同一套色值（ShellTheme）：纯色按钮、单一色相、同心圆角，不用跨色相渐变。 */
+/* 四步引导沿用原生界面的雾紫、樱粉、薄荷和浅蓝。 */
 :root {
-  --page: #f6eaf2;
-  --surface: #fffcfe;
-  --ink: #4d3a55;
-  --muted: #6e5a75;
-  --line: #ead5e5;
-  --rose: #b84484;
-  --rose-deep: #a83877;
-  --rose-soft: #f8e0ec;
-  --lilac: #7652a3;
-  --lilac-soft: #eee6f9;
-  --peach: #c8566a;
-  --peach-soft: #fde5dc;
-  --shade: 138 79 150;
+  --page: #efeff9;
+  --surface: #fefeff;
+  --ink: #353650;
+  --muted: #5d617d;
+  --line: #dbdff1;
+  --lavender: #655cb6;
+  --lavender-deep: #544b9e;
+  --lavender-soft: #ebe8fd;
+  --sky: #356593;
+  --sky-soft: #e3f1fe;
+  --coral: #9f4064;
+  --coral-soft: #ffe6eb;
+  --mint: #196d61;
+  --mint-soft: #dcf6ef;
+  --shade: 100 105 156;
   --gutter: 20px;
   color-scheme: light;
 }
@@ -25,12 +27,12 @@ body {
   font-family: "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
   color: var(--ink);
   background-color: var(--page);
-  /* 首页同款星点：同一色相的小圆点，不是渐变色块。 */
+  /* 首页同款星点：雾紫与浅蓝的小圆点，不是渐变色块。 */
   background-image:
     radial-gradient(circle at 18% 12%, rgb(var(--shade) / .18) 0 1.2px, transparent 1.6px),
-    radial-gradient(circle at 76% 28%, rgb(184 68 132 / .16) 0 1px, transparent 1.4px),
+    radial-gradient(circle at 76% 28%, rgb(101 92 182 / .16) 0 1px, transparent 1.4px),
     radial-gradient(circle at 42% 64%, rgb(var(--shade) / .14) 0 1px, transparent 1.4px),
-    radial-gradient(circle at 88% 82%, rgb(184 68 132 / .14) 0 1.3px, transparent 1.7px);
+    radial-gradient(circle at 88% 82%, rgb(85 157 218 / .25) 0 1.3px, transparent 1.7px);
   background-size: 170px 190px, 130px 150px, 210px 170px, 150px 230px;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
@@ -59,7 +61,7 @@ html.is-intro #guide { visibility: hidden; }
   border: 1px solid #fff;
   box-shadow: 0 14px 34px rgb(var(--shade) / .13), 0 2px 6px rgb(var(--shade) / .06);
 }
-.kicker { margin: 0; font-size: 12px; color: var(--rose-deep); letter-spacing: .06em; }
+.kicker { margin: 0; font-size: 12px; color: var(--lavender-deep); letter-spacing: .06em; }
 h1 { margin: 10px 0 0; font-size: 24px; line-height: 1.3; font-weight: 600; }
 .lede { margin: 10px 0 0; font-size: 13.5px; line-height: 1.7; color: var(--muted); }
 
@@ -81,9 +83,10 @@ h1 { margin: 10px 0 0; font-size: 24px; line-height: 1.3; font-weight: 600; }
   display: grid; place-items: center;
   font-size: 14px; font-weight: 600; letter-spacing: .02em;
 }
-.tone-rose .badge { background: var(--rose-soft); color: var(--rose-deep); }
-.tone-lilac .badge { background: var(--lilac-soft); color: var(--lilac); }
-.tone-peach .badge { background: var(--peach-soft); color: var(--peach); }
+.tone-lavender .badge { background: var(--lavender-soft); color: var(--lavender-deep); }
+.tone-sky .badge { background: var(--sky-soft); color: var(--sky); }
+.tone-coral .badge { background: var(--coral-soft); color: var(--coral); }
+.tone-mint .badge { background: var(--mint-soft); color: var(--mint); }
 .step-words { min-width: 0; padding-top: 1px; }
 .step h3 { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.4; }
 .step p { margin: 4px 0 0; font-size: 12.5px; line-height: 1.65; color: var(--muted); }
@@ -92,9 +95,9 @@ h1 { margin: 10px 0 0; font-size: 24px; line-height: 1.3; font-weight: 600; }
   display: flex; gap: 10px; align-items: flex-start;
   margin-top: 14px; padding: 12px 14px;
   border-radius: 18px;
-  background: var(--lilac-soft);
+  background: var(--mint-soft);
 }
-.tip-mark { flex: none; width: 8px; height: 8px; margin-top: 7px; border-radius: 50%; background: var(--lilac); }
+.tip-mark { flex: none; width: 8px; height: 8px; margin-top: 7px; border-radius: 50%; background: var(--mint); }
 .tip p { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--ink); }
 
 .actions { display: grid; gap: 10px; margin-top: 20px; }
@@ -104,7 +107,7 @@ h1 { margin: 10px 0 0; font-size: 24px; line-height: 1.3; font-weight: 600; }
   transition: transform .14s ease, filter .14s ease;
 }
 .actions button:active { transform: scale(.98); }
-.primary { background: var(--rose); color: #fff; box-shadow: 0 10px 22px rgb(184 68 132 / .28); }
+.primary { background: linear-gradient(115deg, var(--lavender), #486eb4); color: #fff; box-shadow: 0 10px 22px rgb(101 92 182 / .28); }
 .primary:active { filter: brightness(.93); }
 .secondary { background: var(--surface); color: var(--ink); border: 1px solid var(--line) !important; }
 .note { margin: 14px 0 0; text-align: center; font-size: 12px; color: var(--muted); }
@@ -116,14 +119,14 @@ h1 { margin: 10px 0 0; font-size: 24px; line-height: 1.3; font-weight: 600; }
   min-width: 64px; height: 36px; padding: 0 16px;
   font-variant-numeric: tabular-nums;
   border: 1px solid #fff; border-radius: 18px;
-  background: rgb(255 252 254 / .86); color: var(--muted);
+  background: rgb(250 251 255 / .86); color: var(--muted);
   font-size: 13px;
   box-shadow: 0 4px 14px rgb(var(--shade) / .12);
   transition: opacity .3s ease;
 }
 html.is-ready #skip { opacity: 0; pointer-events: none; }
 
-#pct { color: var(--rose-deep); font-weight: 600; }
+#pct { color: var(--lavender-deep); font-weight: 600; }
 #pct:empty { display: none; }
 #pct::before { content: " · "; color: var(--muted); font-weight: 400; }
 
@@ -135,7 +138,15 @@ html.main-build #skip { opacity: 1; pointer-events: auto; }
 #main { position: fixed; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; }
 .slot { position: absolute; border-radius: 18px; }
 
-/* ---------- 开场 ---------- */
+/* 开场沿用 v1.0.1 的玫瑰色。变量只在开场层内生效，后续引导保留首页的雾紫与浅蓝。 */
+#intro, html.is-intro #skip {
+  --page: #f6eaf2;
+  --surface: #fffcfe;
+  --ink: #4d3a55;
+  --muted: #6e5a75;
+  --shade: 138 79 150;
+}
+html.is-intro #skip { background: rgb(255 252 254 / .86); }
 #intro {
   position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 2147483400;
   background: var(--page);
@@ -163,7 +174,7 @@ html.intro-leaving .intro-mark { opacity: 0; transform: scale(.8); transition-du
 .slogan-en { top: calc(42% + var(--ring) + 70px); font-size: 11px; letter-spacing: .3em; text-transform: uppercase; color: var(--muted); opacity: 0; transition: opacity .8s ease .3s; }
 .slogan span { display: inline-block; opacity: 0; transform: translateY(6px); transition: opacity .35s ease, transform .35s ease, color .6s ease; }
 .slogan span.lit { opacity: 1; transform: none; }
-.slogan span.glow { color: var(--rose-deep); }
+.slogan span.glow { color: #a83877; }
 html.mark-on .slogan, html.mark-on .slogan-en { opacity: 1; }
 
 @media (prefers-reduced-motion: reduce) {

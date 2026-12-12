@@ -110,18 +110,21 @@ class DependencyProgress:
     def feed(self, data):
         if not isinstance(data, bytes):
             raise TypeError('Progress log chunks must be bytes')
-        self.partial += data.replace(b'\r', b'\n')
+        chunk = self.partial + data.replace(b'\r', b'\n')
         events = []
-        while b'\n' in self.partial:
-            line, self.partial = self.partial.split(b'\n', 1)
-            if not self.discarding and len(line) <= MAX_LINE:
-                value = self._line(line)
+        start = 0
+        while (end := chunk.find(b'\n', start)) != -1:
+            if not self.discarding and end - start <= MAX_LINE:
+                value = self._line(chunk[start:end])
                 if value is not None:
                     events.append(value)
             self.discarding = False
-        if len(self.partial) > MAX_LINE:
+            start = end + 1
+        if len(chunk) - start > MAX_LINE:
             self.partial = b''
             self.discarding = True
+        else:
+            self.partial = chunk[start:]
         return events
 
     def finish(self, success):
@@ -136,14 +139,34 @@ class ProgressLogTail:
     def __init__(self, path, offset, parser):
         self.path, self.offset, self.parser = Path(path), max(0, int(offset)), parser
 
+    def _batches(self, stream):
+        # Capture one EOF so a background writer cannot prolong the final drain.
+        end = stream.seek(0, 2)
+        if end < self.offset:
+            self.offset = 0
+            self.parser.partial = b''
+            self.parser.discarding = False
+        stream.seek(self.offset)
+        while self.offset < end:
+            data = stream.read(min(end - self.offset, MAX_READ))
+            if not data:
+                break
+            self.offset += len(data)
+            yield self.parser.feed(data)
+
     def poll(self):
         with self.path.open('rb') as stream:
-            size = stream.seek(0, 2)
-            if size < self.offset:
-                self.offset = 0
-                self.parser.partial = b''
-                self.parser.discarding = False
-            stream.seek(self.offset)
-            data = stream.read(MAX_READ)
-            self.offset += len(data)
-        return self.parser.feed(data)
+            return next(self._batches(stream), [])
+
+    def final_progress(self, check_cancel):
+        latest = None
+        with self.path.open('rb') as stream:
+            for events in self._batches(stream):
+                check_cancel()
+                if events:
+                    latest = events[-1]
+        if self.parser.partial:
+            events = self.parser.feed(b'\n')
+            if events:
+                latest = events[-1]
+        return latest

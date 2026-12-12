@@ -144,20 +144,3 @@ def complete(home, root, manifest, abi, cancel, *, node_verified):
     if report['removed'] or report['retained'] or not (paths.state / REPORT).exists():
         _publish(paths.state / REPORT, report)
     return report
-
-def retire_attempt(home, root, attempt, copies, cancel):
-    """Only the caller's completed, unreferenced attempt may invoke this."""
-    attempt = Path(attempt)
-    paths = RuntimePaths(home, root)
-    if (attempt.parent != paths.state / 'napcat/attempts'
-            or not re.fullmatch('[0-9a-f]{32}', attempt.name)
-            or os.path.lexists(root / '.napcat-host-pending.json')):
-        raise ValueError('Invalid completed attempt')
-    _directory(attempt, paths.home)
-    record = _read(attempt / 'attempt.json')
-    if record.get('state') != 'complete' or record.get('copies') != copies:
-        raise ValueError('Attempt is not a completed owned transaction')
-    for name, identity in copies.items():
-        if name not in ('install.sh', 'NapCat.Shell.zip', 'QQ.deb'):
-            raise ValueError('Unexpected attempt copy')
-        _retire(attempt / name, identity, cancel)

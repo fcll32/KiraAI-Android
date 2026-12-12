@@ -7,8 +7,8 @@ import shutil
 import stat
 
 from linux_installer import checkpoint
-from runtime_paths import (KIRA_PROGRAM, KIRA_REQUIREMENTS, KIRA_VENV, NAPCAT_DATA,
-                           NAPCAT_PROGRAM, RuntimePaths, existing_generations, generation_digest,
+from runtime_paths import (KIRA_PROGRAM, KIRA_REQUIREMENTS, KIRA_VENV, SNOWLUMA_PROGRAM,
+                           RuntimePaths, existing_generations, generation_digest,
                            read_private_file, read_private_json)
 
 
@@ -66,7 +66,7 @@ def _size(path, budget, cancel, *, exclude_root_child=None):
 
 
 def report(home, artifact, reason, cancel):
-    import napcat_runtime
+    import snowluma_runtime
 
     paths = RuntimePaths(home)
     home = paths.home
@@ -89,13 +89,11 @@ def report(home, artifact, reason, cancel):
                 requirements = current.from_guest(KIRA_REQUIREMENTS)
                 code_size = _size(program, budget, cancel, exclude_root_child='venv')
                 venv_size = _size(venv, budget, cancel)
-                napcat = napcat_runtime.metadata(root)
+                snowluma = snowluma_runtime.metadata(root)
                 entry.update(paths=current.status_paths(), program=code_size, python_environment=venv_size,
-                             napcat_program=_size(current.from_guest(NAPCAT_PROGRAM), budget, cancel),
-                             napcat_data=_size(current.from_guest(NAPCAT_DATA), budget, cancel),
+                             snowluma_program=_size(current.from_guest(SNOWLUMA_PROGRAM), budget, cancel),
                              kira_version=_public_match(program / 'core/config/default.py', r'^VERSION\s*=\s*["\'](v?\d{1,5}\.\d{1,5}\.\d{1,5})["\']'),
-                             napcat_version=napcat['version'] if re.fullmatch(r'v\d{1,5}\.\d{1,5}\.\d{1,5}', napcat['version']) else None,
-                             qq_version=napcat['qq_version'] if re.fullmatch(r'\d{1,5}\.\d{1,5}\.\d{1,5}-\d{1,9}', napcat['qq_version']) else None,
+                             snowluma_version=snowluma['version'], qq_version=snowluma['qq_version'],
                              requirements_present=requirements.is_file(),
                              requirements_sha256=_file_identity(requirements),
                              requirements_install_sha256=_requirements_identity(venv / '.kira-requirements.json'),
@@ -104,8 +102,7 @@ def report(home, artifact, reason, cancel):
                 entry['inventory_unavailable'] = True
         roots.append(entry)
     required = max((item.get('program', {}).get('logical_bytes', 0)
-                    + item.get('napcat_program', {}).get('logical_bytes', 0)
-                    + item.get('napcat_data', {}).get('logical_bytes', 0) for item in roots), default=0)
+                    + item.get('snowluma_program', {}).get('logical_bytes', 0) for item in roots), default=0)
     try:
         free = shutil.disk_usage(paths.state if paths.state.is_dir() else home).free
     except OSError:

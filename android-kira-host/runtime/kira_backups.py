@@ -5,7 +5,6 @@ been unpacked into a private staging directory. The trees it replaces are moved
 aside, never deleted by the swap, and an interrupted swap is rolled back.
 """
 import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -14,7 +13,9 @@ import stat
 import tarfile
 import time
 import uuid
-from linux_installer import checkpoint
+from runtime_records import write_json
+from linux_installer import InstallationCancelled, checkpoint
+from runtime_cache import SOURCE_FILES as RESTORE_REQUIRED
 from runtime_paths import KIRA_DATA, KIRA_PROGRAM, RuntimePaths, private_path, read_private_json
 
 LIMIT = 2
@@ -22,8 +23,6 @@ NAME = re.compile(r'kira-\d{8}-\d{6}-[0-9a-f]{8}\.tar')
 RESTORE_DIR = 'restore'
 RESTORE_JOURNAL = 'journal.json'
 RESTORE_SCHEMA = 'kira-restore/v1'
-# The official entry points a restored program must contain before it may replace the current one.
-RESTORE_REQUIRED = ('main.py', 'requirements.txt', 'core/supervisor.py', 'core/launcher.py', 'webui/app.py')
 RESTORE_MEMBER_LIMIT = 500_000
 _ROOTS = ((KIRA_PROGRAM[1:], 'program'), (KIRA_DATA[1:], 'data'))
 _STAGE = re.compile(r'stage-[0-9a-f]{32}')
@@ -45,14 +44,7 @@ def _write_record(path, record):
     temporary = path.with_name(path.name + '.tmp')
     if temporary.is_symlink() or path.is_symlink():
         raise ValueError('Backup completion record is not private')
-    try:
-        with temporary.open('w', encoding='utf-8') as stream:
-            json.dump(record, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json(path, record, durable=True)
 
 
 def _hash(path, cancel, before):
@@ -74,40 +66,25 @@ def _inspect(path, cancel):
     before = _regular(path)
     if before.st_size < 1024 or before.st_size % 512:
         raise ValueError('Backup archive is incomplete')
-    with path.open('rb') as stream:
-        stream.seek(-1024, 2)
-        if stream.read() != bytes(1024):
-            raise ValueError('Backup archive has no complete end marker')
-    roots = set()
     with tarfile.open(path, 'r:') as archive:
-        for member in archive:
-            checkpoint(cancel)
-            name = PurePosixPath(member.name)
-            if name.is_absolute() or '..' in name.parts:
-                raise ValueError('Backup archive contains an unsafe path')
-            text = name.as_posix().rstrip('/')
-            root = next((root for root in (KIRA_PROGRAM[1:], KIRA_DATA[1:])
-                         if text == root or text.startswith(root + '/')), None)
-            if root is None or not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
-                raise ValueError('Backup archive contains an unexpected object')
-            roots.add(root)
-            if member.isfile():
-                with archive.extractfile(member) as stream:
-                    while stream.read(128 * 1024):
-                        checkpoint(cancel)
-    if roots != {KIRA_PROGRAM[1:], KIRA_DATA[1:]}:
-        raise ValueError('Backup archive is missing program or user data')
+        # Seek over file bodies. _hash reads all bytes once, including tar padding.
+        for _ in _members(archive, cancel):
+            pass
+        for offset in {archive.offset, before.st_size - 1024}:
+            archive.fileobj.seek(offset)
+            if archive.fileobj.read(1024) != bytes(1024):
+                raise ValueError('Backup archive has no complete end marker')
     return before, _hash(path, cancel, before)
 
 
 def _record(path, info, digest, created=None):
     return {'schema': 'kira-backup/v1', 'state': 'complete', 'filename': path.name,
             'size': info.st_size, 'sha256': digest, 'archive_mtime_ns': info.st_mtime_ns,
-            'archive_inode': info.st_ino,
+            'archive_inode': info.st_ino, 'restore_schema': RESTORE_SCHEMA,
             'created_at_unix_ms': created if created is not None else info.st_mtime_ns // 1_000_000}
 
 
-def _completed(path, cancel):
+def _completed(path, cancel, *, retiring=False):
     record_path = path.with_name(path.name + '.json')
     try:
         record = read_private_json(record_path, 8192)
@@ -123,10 +100,18 @@ def _completed(path, cancel):
             or type(record.get('created_at_unix_ms')) is not int
             or not re.fullmatch('[0-9a-f]{64}', str(record.get('sha256', '')))):
         raise ValueError('Backup completion record is invalid')
-    if _hash(path, cancel, info) != record['sha256']:
+    # Before counting older receipts towards retention, check today's restore contract once.
+    upgrade = retiring and record.get('restore_schema') != RESTORE_SCHEMA
+    if upgrade:
+        info, digest = _inspect(path, cancel)
+    else:
+        digest = _hash(path, cancel, info)
+    if digest != record['sha256']:
         raise ValueError('Backup content does not match its completion record')
-    if record.get('archive_mtime_ns') != info.st_mtime_ns or record.get('archive_inode') != info.st_ino:
-        record = _record(path, info, record['sha256'], record['created_at_unix_ms'])
+    if upgrade or record.get('archive_mtime_ns') != info.st_mtime_ns or record.get('archive_inode') != info.st_ino:
+        record.update(archive_mtime_ns=info.st_mtime_ns, archive_inode=info.st_ino)
+        if upgrade:
+            record['restore_schema'] = RESTORE_SCHEMA
         _write_record(record_path, record)
     return record, info
 
@@ -146,29 +131,28 @@ def finalize_backup(folder, filename, cancel):
     os.replace(partial, destination)
     record = _record(destination, info, digest, int(time.time() * 1000))
     _write_record(folder / (filename + '.json'), record)
-    warnings = []
-    completed = []
-    for path in folder.iterdir():
-        if not NAME.fullmatch(path.name) or path.is_symlink():
+    try:
+        warnings = _retire_older(destination, cancel)
+    except (InstallationCancelled, OSError):
+        warnings = ['Backup published; older archive cleanup was interrupted']
+    return record, warnings
+
+
+def _retire_older(destination, cancel):
+    # Always keep the current archive, even when the clock moves backwards.
+    warnings, older = [], []
+    for path in destination.parent.iterdir():
+        checkpoint(cancel)
+        if path == destination or not NAME.fullmatch(path.name) or path.is_symlink():
             continue
         try:
-            if path == destination:
-                completed.append((record, info, path))
-            else:
-                old_record, old_info = _completed(path, cancel)
-                completed.append((old_record, old_info, path))
+            record, info = _completed(path, cancel, retiring=True)
+            older.append((record['created_at_unix_ms'], path, info))
         except (OSError, ValueError, tarfile.TarError):
             warnings.append('An existing backup could not be verified and was retained')
-    checkpoint(cancel)
-    completed.sort(key=lambda item: (item[0]['created_at_unix_ms'], item[2].name), reverse=True)
-    # Keep the newly validated backup even if the clock moved backwards.
-    keep = {destination}
-    for _, _, path in completed:
-        if len(keep) < LIMIT:
-            keep.add(path)
-    for _, snapshot, path in completed:
-        if path in keep:
-            continue
+    older.sort(reverse=True)
+    for _, path, snapshot in older[LIMIT - 1:]:
+        checkpoint(cancel)
         try:
             metadata = path.with_name(path.name + '.json')
             _regular(metadata)
@@ -178,7 +162,7 @@ def finalize_backup(folder, filename, cancel):
             metadata.unlink(missing_ok=True)
         except (OSError, ValueError):
             warnings.append('An old backup could not be retired; check backup management')
-    return record, warnings
+    return warnings
 
 
 def _locate(name):
@@ -215,6 +199,48 @@ def _check_link(parts, target):
             depth.append(part)
 
 
+def _members(archive, cancel, required=RESTORE_REQUIRED):
+    """Apply the same layout rules before publication, legacy retirement and extraction."""
+    entries = {}
+    missing = set(required)
+    for count, member in enumerate(archive, 1):
+        checkpoint(cancel)
+        if count > RESTORE_MEMBER_LIMIT:
+            raise ValueError('Backup archive contains too many objects')
+        kind, parts = _locate(member.name)
+        if kind == 'program' and parts[:1] == ('venv',):
+            raise ValueError('Backup unexpectedly contains a Python environment')
+        key = kind
+        for part in parts:
+            if entries.setdefault(key, 'dir') != 'dir':
+                raise ValueError('Backup archive writes through a link or a file')
+            key += '/' + part
+        if key in entries and not (member.isdir() and entries[key] == 'dir'):
+            raise ValueError('Backup archive contains a duplicate object')
+        if member.isdir():
+            entries[key] = 'dir'
+        elif not parts:
+            raise ValueError('Backup archive contains an unexpected object')
+        elif member.issym():
+            _check_link(parts, member.linkname)
+            entries[key] = 'link'
+        elif member.isfile() or member.islnk():
+            if member.islnk():
+                other, source = _locate(member.linkname)
+                if other != kind or entries.get('/'.join((other, *source))) != 'file':
+                    raise ValueError('Backup archive contains an invalid hard link')
+            entries[key] = 'file'
+            if kind == 'program':
+                missing.discard('/'.join(parts))
+        else:
+            raise ValueError('Backup archive contains an unexpected object')
+        yield member, kind, parts
+    if missing:
+        raise ValueError('Backup does not contain a complete Kira program')
+    if 'data' not in entries:
+        raise ValueError('Backup archive is missing user data')
+
+
 def _real_directory(base, parts):
     """Create missing ancestors as private directories; refuse to pass through links or files."""
     current = base
@@ -230,26 +256,18 @@ def _real_directory(base, parts):
     return current
 
 
-def _extract(archive_path, stage, cancel):
+def _extract(archive_path, stage, cancel, required):
     """Unpack a verified archive into stage/program and stage/data without following anything it contains."""
     for _, kind in _ROOTS:
         os.mkdir(stage / kind, 0o700)
     directories = []
-    count = 0
     with tarfile.open(archive_path, 'r:') as archive:
-        for member in archive:
-            checkpoint(cancel)
-            count += 1
-            if count > RESTORE_MEMBER_LIMIT:
-                raise ValueError('Backup archive contains too many objects')
-            kind, parts = _locate(member.name)
+        for member, kind, parts in _members(archive, cancel, required):
             base = stage / kind
             if member.isdir():
                 target = _real_directory(base, parts)
                 directories.append((target, member.mode, member.mtime))
                 continue
-            if not parts:
-                raise ValueError('Backup archive contains an unexpected object')
             target = _real_directory(base, parts[:-1]) / parts[-1]
             if os.path.lexists(target):
                 raise ValueError('Backup archive contains a duplicate object')
@@ -263,12 +281,9 @@ def _extract(archive_path, stage, cancel):
                 os.chmod(target, member.mode & 0o777)
                 os.utime(target, (member.mtime, member.mtime))
             elif member.issym():
-                _check_link(parts, member.linkname)
                 os.symlink(member.linkname, target)
             elif member.islnk():
-                linked_kind, linked_parts = _locate(member.linkname)
-                if linked_kind != kind or not linked_parts:
-                    raise ValueError('Backup archive contains a link that leaves the restored data')
+                _, linked_parts = _locate(member.linkname)
                 source = _real_directory(base, linked_parts[:-1]) / linked_parts[-1]
                 if not stat.S_ISREG(source.lstat().st_mode):
                     raise ValueError('Backup archive contains a hard link to a missing file')
@@ -301,7 +316,10 @@ def _owned(work, name, pattern):
     """A direct, real child directory of the working directory whose name this module generated."""
     if not isinstance(name, str) or not pattern.fullmatch(name):
         raise ValueError('Restore journal names an unexpected directory')
-    return work / name
+    path = work / name
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError('Restore working directory is missing or not private')
+    return path
 
 
 def _remove_tree(path):
@@ -323,6 +341,12 @@ def _move(source, destination):
     os.rename(source, destination)
 
 
+def _restore_targets(home, program, data):
+    if data != RuntimePaths(home).data or not program.as_posix().endswith(KIRA_PROGRAM):
+        raise ValueError('Unexpected restore destinations')
+    return {'program': program, 'data': data}
+
+
 def recover_restore(home):
     """Finish or undo a swap that a crash interrupted. Returns 'none', 'completed' or 'rolled_back'."""
     home = Path(home)
@@ -334,27 +358,42 @@ def recover_restore(home):
         return 'none'
     if not isinstance(journal, dict) or journal.get('schema') != RESTORE_SCHEMA:
         raise ValueError('Restore journal is invalid; program and data were left untouched')
-    if journal.get('state') != 'swapping':
+    if journal.get('state') in ('completed', 'rolled_back'):
         return 'none'
+    if journal.get('state') != 'swapping':
+        raise ValueError('Unknown restore journal state')
     stage = _owned(work, journal.get('stage'), _STAGE)
     previous = _owned(work, journal.get('previous'), _PREVIOUS)
     if not isinstance(journal.get('program'), str) or not isinstance(journal.get('data'), str):
         raise ValueError('Restore journal is invalid; program and data were left untouched')
     program = private_path(home, journal['program'])
-    data = private_path(home, journal['data'])
-    moved = {'program': program, 'data': data}
-    if not os.path.lexists(stage / 'program') and not os.path.lexists(stage / 'data'):
-        # Both new trees left staging, so both are in place: only the bookkeeping was interrupted.
-        if not (program.is_dir() and data.is_dir()):
-            raise ValueError('Restore journal does not match the directories on disk')
-        outcome = 'completed'
+    targets = _restore_targets(home, program, private_path(home, journal['data']))
+    # Both old trees move first, then the new program, then the new data. Validate
+    # the entire snapshot before moving anything: a missing stage is not proof of delivery.
+    staged, live, saved = set(), set(), set()
+    for kind, target in targets.items():
+        for path, found in ((stage / kind, staged), (target, live), (previous / kind, saved)):
+            if os.path.lexists(path):
+                if path.is_symlink() or not path.is_dir():
+                    raise ValueError('Restore tree is not a private directory')
+                found.add(kind)
+    originals = saved | (live & staged)
+    if 'originals' in journal and journal['originals'] != sorted(originals):
+        raise ValueError('Restore journal does not account for the original trees')
+    if staged == targets.keys():
+        valid = not (saved & live)  # Before delivery or partway through rollback.
+    elif staged == {'data'}:
+        valid = live == {'program'}
     else:
-        # Not every new tree arrived: put the new ones back into staging, then return the old ones.
-        for kind, target in moved.items():
-            if not os.path.lexists(stage / kind) and os.path.lexists(target):
-                _move(target, stage / kind)
-        for kind, target in moved.items():
-            if os.path.lexists(previous / kind) and not os.path.lexists(target):
+        valid = not staged and live == targets.keys()
+    if not valid:
+        raise ValueError('Restore journal does not match the directories on disk')
+    outcome = 'completed'
+    if staged:
+        if 'program' not in staged:
+            _move(program, stage / 'program')
+        for kind, target in targets.items():
+            if kind in saved:
                 _move(previous / kind, target)
         outcome = 'rolled_back'
     _finish_restore(work, journal, stage, previous, program, outcome)
@@ -368,14 +407,18 @@ def _finish_restore(work, journal, stage, previous, program, outcome):
         if os.path.lexists(venv) and not os.path.lexists(program / 'venv'):
             _move(venv, program / 'venv')
     _write_record(work / RESTORE_JOURNAL, {**journal, 'state': outcome, 'finished_at_unix_ms': int(time.time() * 1000)})
-    _remove_tree(stage)
-    if outcome == 'completed':
-        # Exactly one set of replaced trees is kept: the one this restore just set aside.
-        for path in list(work.iterdir()):
-            if _PREVIOUS.fullmatch(path.name) and path != previous:
-                _remove_tree(path)
-    elif os.path.lexists(previous) and not any(previous.iterdir()):
-        previous.rmdir()
+    # The journal already records the result. Cleanup failure cannot undo that commit.
+    try:
+        _remove_tree(stage)
+        if outcome == 'completed':
+            for path in work.iterdir():
+                if _PREVIOUS.fullmatch(path.name) and path != previous:
+                    _remove_tree(path)
+        elif os.path.lexists(previous) and not any(previous.iterdir()):
+            previous.rmdir()
+    except OSError:
+        return False
+    return True
 
 
 def restore_backup(home, folder, filename, expected_sha256, program, data, cancel, *, required=RESTORE_REQUIRED):
@@ -391,13 +434,13 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
     recover_restore(home)
     work = _restore_work(home)
     work.mkdir(parents=True, exist_ok=True)
-    for kind, target in (('program', program), ('data', data)):
+    targets = _restore_targets(home, program, data)
+    for kind, target in targets.items():
         if target.is_symlink() or (os.path.lexists(target) and not target.is_dir()):
             raise ValueError('Current ' + kind + ' location is not a private directory')
         if not target.parent.is_dir() or target.parent.stat().st_dev != work.stat().st_dev:
             raise ValueError('Restore cannot swap directories across storage volumes')
-    relative = {'program': program.resolve().relative_to(home.resolve()).as_posix(),
-                'data': data.resolve().relative_to(home.resolve()).as_posix()}
+    relative = {kind: path.resolve().relative_to(home.resolve()).as_posix() for kind, path in targets.items()}
     archive = folder / filename
     record, info = _completed(archive, cancel)
     if expected_sha256 is not None and record['sha256'] != expected_sha256:
@@ -409,12 +452,7 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
     stage = work / ('stage-' + uuid.uuid4().hex)
     os.mkdir(stage, 0o700)
     try:
-        _extract(archive, stage, cancel)
-        staged = stage / 'program'
-        if not all((staged / item).is_file() and not (staged / item).is_symlink() for item in required):
-            raise ValueError('Backup does not contain a complete Kira program')
-        if os.path.lexists(staged / 'venv'):
-            raise ValueError('Backup unexpectedly contains a Python environment')
+        _extract(archive, stage, cancel, required)
         if _identity(info) != _identity(_regular(archive)):
             raise ValueError('Backup changed during restoration')
         checkpoint(cancel)
@@ -425,17 +463,19 @@ def restore_backup(home, folder, filename, expected_sha256, program, data, cance
     previous = work / ('previous-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
     os.mkdir(previous, 0o700)
     journal = {'schema': RESTORE_SCHEMA, 'state': 'swapping', 'stage': stage.name, 'previous': previous.name,
-               'filename': filename, 'sha256': record['sha256'], 'program': relative['program'], 'data': relative['data'],
+               'filename': filename, 'sha256': record['sha256'], **relative,
+               'originals': sorted(kind for kind, path in targets.items() if path.is_dir()),
                'started_at_unix_ms': int(time.time() * 1000)}
     _write_record(work / RESTORE_JOURNAL, journal)
     try:
-        for kind, target in (('program', program), ('data', data)):
+        for kind, target in targets.items():
             if os.path.lexists(target):
                 _move(target, previous / kind)
-        for kind, target in (('program', program), ('data', data)):
+        for kind, target in targets.items():
             _move(stage / kind, target)
     except BaseException:
         recover_restore(home)
         raise
-    _finish_restore(work, journal, stage, previous, program, 'completed')
-    return {'filename': filename, 'sha256': record['sha256'], 'previous': previous.relative_to(home).as_posix()}
+    cleaned = _finish_restore(work, journal, stage, previous, program, 'completed')
+    return {'filename': filename, 'sha256': record['sha256'], 'previous': previous.relative_to(home).as_posix(),
+            'cleanup_pending': not cleaned}

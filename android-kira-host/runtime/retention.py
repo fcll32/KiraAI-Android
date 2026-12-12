@@ -1,40 +1,41 @@
-"""Bounded growth for host logs, install records and caches (plan R5C3).
+"""Bounded growth for host logs, downloads and caches (plan R5C3).
 
 Rules confirmed by the user on 2026-11-15:
 - a component log over 8 MiB is rotated and two older logs are kept;
-- only the three most recent NapCat install records are kept;
-- NapCat download caches keep only the current version;
+- retain the pinned SnowLuma and QQ packages and their resumable downloads;
 - two old panel backups are kept;
 - APT, pip and npm caches are cleared only when free space is under 1 GiB.
 (The downloaded APK update is handled by the Android app, which can tell whether it was installed.)
 
 Never touched: KiraAI or QQ data, plugins, Kira backups (their own two-copy rule applies),
-an unfinished NapCat installation and its files, failed install records (listed for the
-user instead) and anything whose name or type this module does not recognise.
+and anything whose name or type this module does not recognise.
 
 `apply` runs only while no guest process exists, so nothing it removes can be in use.
 """
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import tempfile
 import time
 
+from runtime_records import write_json
 from linux_installer import checkpoint
-from runtime_paths import NAPCAT_PENDING, RuntimePaths, read_private_json
+from runtime_paths import RuntimePaths
 
 LOG_LIMIT = 8 * 1024 * 1024
 LOG_KEEP = 2
-ATTEMPT_KEEP = 3
 PANEL_BACKUP_KEEP = 2
 PACKAGE_CACHE_FREE = 1024 * 1024 * 1024
+# The guest /tmp survives restarts, unlike a booted Linux; entries untouched this long go.
+GUEST_TMP_MAX_AGE = 7 * 24 * 3600
+_TMP_SCAN_LIMIT = 20000
 REPORT = 'retention-report.json'
 
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 _LOG = re.compile(r'[A-Za-z0-9_.-]+\.log')
-_DOWNLOAD = (re.compile(r'NapCat\.Shell-v\d+\.\d+\.\d+\.zip'), re.compile(r'napcat-install-[0-9a-f]{40}\.sh'),
+_DOWNLOAD = (re.compile(r'SnowLuma-v\d+\.\d+\.\d+-linux-(?:arm64|x64)-lite\.tar\.gz'),
              re.compile(r'linuxqq_\d+\.\d+\.\d+-\d+_(?:arm64|amd64)\.deb'))
 # Package-manager caches inside the guest: (guest-relative directory, what it is).
 _PACKAGE_CACHES = (('var/cache/apt/archives', 'apt'), ('root/.cache/pip', 'pip'), ('root/.npm/_cacache', 'npm'))
@@ -74,44 +75,67 @@ def _delete(path):
     shutil.rmtree(path)
 
 
+def _age_log_copies(path):
+    dropped = 0
+    oldest = path.with_name(path.name + '.' + str(LOG_KEEP))
+    if oldest.is_file() and not oldest.is_symlink():
+        dropped = oldest.stat().st_size
+        oldest.unlink()
+    for index in range(LOG_KEEP - 1, 0, -1):
+        older = path.with_name(path.name + '.' + str(index))
+        if older.is_file() and not older.is_symlink():
+            os.replace(older, path.with_name(path.name + '.' + str(index + 1)))
+    return dropped
+
+
 def rotate_log(path):
     """Before a writer opens it: shift name.log -> name.log.1 -> name.log.2, dropping the oldest. Returns bytes dropped."""
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size <= LOG_LIMIT:
         return 0
-    dropped = 0
-    oldest = path.with_name(path.name + '.' + str(LOG_KEEP))
-    if oldest.is_file() and not oldest.is_symlink():
-        dropped = oldest.stat().st_size
-        oldest.unlink()
-    for index in range(LOG_KEEP - 1, 0, -1):
-        older = path.with_name(path.name + '.' + str(index))
-        if older.is_file() and not older.is_symlink():
-            os.replace(older, path.with_name(path.name + '.' + str(index + 1)))
+    dropped = _age_log_copies(path)
     os.replace(path, path.with_name(path.name + '.1'))
     return dropped
 
 
-def truncate_log(path):
-    """For a log a running process keeps open in append mode: copy it to .1, then empty it in place."""
+def truncate_log(path, cancel=None):
+    """Archive a stable snapshot, then truncate the same append-only inode."""
     path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size <= LOG_LIMIT:
+    if path.is_symlink() or not path.is_file():
         return 0
-    dropped = 0
-    oldest = path.with_name(path.name + '.' + str(LOG_KEEP))
-    if oldest.is_file() and not oldest.is_symlink():
-        dropped = oldest.stat().st_size
-        oldest.unlink()
-    for index in range(LOG_KEEP - 1, 0, -1):
-        older = path.with_name(path.name + '.' + str(index))
-        if older.is_file() and not older.is_symlink():
-            os.replace(older, path.with_name(path.name + '.' + str(index + 1)))
-    copy = path.with_name(path.name + '.1')
-    with path.open('rb') as source, copy.open('wb') as target:
-        shutil.copyfileobj(source, target, 1024 * 1024)
-    # Writers use O_APPEND, so their next write lands at the start of the emptied file.
-    os.truncate(path, 0)
-    return dropped
+    temporary = None
+    try:
+        with path.open('r+b', buffering=0) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= LOG_LIMIT:
+                return 0
+            with tempfile.NamedTemporaryFile(prefix='.' + path.name + '-', suffix='.tmp',
+                                             dir=path.parent, delete=False) as target:
+                temporary = Path(target.name)
+                remaining = info.st_size
+                while remaining:
+                    if cancel is not None:
+                        checkpoint(cancel)
+                    data = source.read(min(remaining, 1024 * 1024))
+                    if not data:
+                        return 0
+                    target.write(data)
+                    remaining -= len(data)
+            if os.fstat(source.fileno()).st_size != info.st_size:
+                # A producer appended during the copy. Preserve the complete
+                # live log and let the next maintenance pass try again.
+                return 0
+            if cancel is not None:
+                checkpoint(cancel)
+            dropped = _age_log_copies(path)
+            os.replace(temporary, path.with_name(path.name + '.1'))
+            temporary = None
+            if os.fstat(source.fileno()).st_size == info.st_size:
+                source.truncate(0)
+            return dropped
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _record(report, kind, removed=None, size=0, keep=None, reason=None):
@@ -130,75 +154,22 @@ def _logs(state, report):
                 _record(report, 'logs', path.name + '.' + str(LOG_KEEP), dropped)
 
 
-def _pending(root):
-    """The attempt and shell archive an unfinished NapCat installation still needs."""
-    path = Path(root) / NAPCAT_PENDING[1:]
-    if not os.path.lexists(path):
-        return None, set(), False
-    try:
-        value = read_private_json(path, 65536)
-        names = {value['shell']['filename']} if isinstance(value.get('shell'), dict) else set()
-        return value.get('attempt'), names, True
-    except (OSError, ValueError, KeyError, TypeError):
-        return None, set(), True
-
-
-def _attempts(napcat, root, report, cancel):
-    directory = napcat / 'attempts'
-    if not _owned_dir(directory):
+def _downloads(state, current, report, cancel):
+    bridge = state / 'snowluma'
+    directory = bridge / 'downloads'
+    if not current or not _owned_dir(bridge) or not _owned_dir(directory):
         return
-    protected, _, pending = _pending(root)
-    finished = []
     for path in directory.iterdir():
         checkpoint(cancel)
-        if not _HEX32.fullmatch(path.name) or not _owned_dir(path):
-            _record(report, 'install_records', keep=path.name, reason='unrecognised')
+        name = path.name.removesuffix('.part')
+        if name in current:
             continue
-        try:
-            record = read_private_json(path / 'attempt.json', 65536)
-            state = record.get('state') if isinstance(record, dict) else None
-            moment = (path / 'attempt.json').stat().st_mtime
-        except (OSError, ValueError):
-            state, moment = None, path.stat().st_mtime
-        if path.name == protected or state in ('preparing', 'installing') or state is None:
-            if path.name != protected and state is None:
-                _record(report, 'install_records', keep=path.name, reason='unreadable')
-            continue
-        finished.append((moment, path.name, state, path))
-    finished.sort(reverse=True)
-    if pending:
-        # An unfinished installation may still need any earlier record for diagnosis or recovery.
-        return
-    for _, name, state, path in finished[ATTEMPT_KEEP:]:
-        if state != 'complete':
-            # Evidence of a failed or cancelled installation stays until the user looks at it.
-            _record(report, 'install_records', keep=name, reason=state)
-            continue
-        size = _bytes(path)
-        _delete(path)
-        _record(report, 'install_records', removed=name, size=size)
-
-
-def _downloads(napcat, root, current, report):
-    directory = napcat / 'downloads'
-    if not _owned_dir(directory):
-        return
-    _, needed, pending = _pending(root)
-    keep = set(current) | needed
-    for path in directory.iterdir():
-        if path.is_symlink() or not path.is_file():
-            _record(report, 'napcat_downloads', keep=path.name, reason='not a regular file')
-            continue
-        partial = path.name.endswith('.part') and any(rule.fullmatch(path.name[:-5]) for rule in _DOWNLOAD)
-        known = any(rule.fullmatch(path.name) for rule in _DOWNLOAD)
-        if not (known or partial):
-            _record(report, 'napcat_downloads', keep=path.name, reason='unrecognised')
-            continue
-        if pending or path.name in keep:
+        if path.is_symlink() or not path.is_file() or not any(rule.fullmatch(name) for rule in _DOWNLOAD):
+            _record(report, 'snowluma_downloads', keep=path.name, reason='unrecognised')
             continue
         size = path.stat().st_size
         path.unlink()
-        _record(report, 'napcat_downloads', removed=path.name, size=size)
+        _record(report, 'snowluma_downloads', removed=path.name, size=size)
 
 
 def _panel_backups(state, report):
@@ -248,21 +219,62 @@ def _package_caches(root, report, cancel):
             _record(report, 'package_caches', removed=kind + '/' + path.name, size=size)
 
 
-def apply(home, root, cancel, *, napcat_current=()):
-    """Apply every rule once; a failure in one category is reported and never blocks startup.
+def _newest_change(path):
+    """Latest mtime anywhere in the entry, or None when it is too large to scan (then it is kept)."""
+    newest = path.lstat().st_mtime
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        return newest
+    seen = 0
+    for folder, names, files in os.walk(path):
+        for name in names + files:
+            seen += 1
+            if seen > _TMP_SCAN_LIMIT:
+                return None
+            try:
+                newest = max(newest, (Path(folder) / name).lstat().st_mtime)
+            except OSError:
+                pass
+    return newest
 
-    napcat_current: download file names the installed (or, if none, the bundled baseline) NapCat needs.
+
+def _guest_tmp(root, report, cancel, now=None):
+    """Remove guest /tmp entries nothing has changed for a week (browser profiles left by a kill, old locks).
+
+    Runs before any guest process exists, so nothing here is open. A cache that is
+    still rewritten keeps a recent time and stays.
     """
+    directory = Path(root) / 'tmp'
+    if not _owned_dir(directory):
+        return
+    now = time.time() if now is None else now
+    for path in sorted(directory.iterdir()):
+        checkpoint(cancel)
+        try:
+            newest = _newest_change(path)
+            if newest is None or now - newest < GUEST_TMP_MAX_AGE:
+                continue
+            size = _bytes(path)
+            if stat.S_ISDIR(path.lstat().st_mode):
+                _delete(path)
+            else:
+                # Files, links, sockets and FIFOs alike; a link is removed, never followed.
+                path.unlink()
+            _record(report, 'guest_tmp', removed=path.name, size=size)
+        except OSError:
+            _record(report, 'guest_tmp', keep=path.name, reason='not removable')
+
+
+def apply(home, root, cancel, *, current=()):
+    """Apply each rule independently before starting any guest process."""
     paths = RuntimePaths(home, root)
     state = paths.state
     report = {'version': 1, 'at_unix_ms': int(time.time() * 1000), 'reclaimed_bytes': {}, 'removed': [],
               'kept_for_review': [], 'errors': [], 'package_caches_cleaned': False}
-    napcat = state / 'napcat'
     steps = (('logs', lambda: _logs(state, report)),
-             ('install_records', lambda: _attempts(napcat, root, report, cancel)),
-             ('napcat_downloads', lambda: _downloads(napcat, root, napcat_current, report)),
+             ('snowluma_downloads', lambda: _downloads(state, current, report, cancel)),
              ('panel_backups', lambda: _panel_backups(state, report)),
-             ('package_caches', lambda: _package_caches(root, report, cancel)))
+             ('package_caches', lambda: _package_caches(root, report, cancel)),
+             ('guest_tmp', lambda: _guest_tmp(root, report, cancel)))
     for kind, step in steps:
         checkpoint(cancel)
         try:
@@ -270,7 +282,5 @@ def apply(home, root, cancel, *, napcat_current=()):
         except (OSError, ValueError) as error:
             report['errors'].append({'kind': kind, 'error': type(error).__name__})
     report['reclaimed_total_bytes'] = sum(report['reclaimed_bytes'].values())
-    temporary = state / (REPORT + '.tmp')
-    temporary.write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')
-    os.replace(temporary, state / REPORT)
+    write_json(state / REPORT, report)
     return report

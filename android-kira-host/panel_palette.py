@@ -4,7 +4,7 @@ The panel ships compiled Tailwind v3, so its blues and purples are literal value
 utility rule, not variables. This tool reads every stylesheet in the panel's dist.zip, finds
 each rule that uses a Tailwind blue, sky, indigo, violet or purple value (any format, any
 alpha, inside or outside @media), and writes a rule with the same selector that uses one flat
-colour of the same depth from the shell palette: blues become rose, purples become lilac.
+colour of the same depth from the shell palette: primary actions use lavender and secondary accents use sky blue.
 No gradients are produced; the injected stylesheet only recolours, it never edits the panel.
 
 usage: panel_palette.py [official-kira-seed.zip]    (default: build/runtime/assets/official-kira-seed.zip)
@@ -34,18 +34,16 @@ TAILWIND = {
     'purple': ['250 245 255', '243 232 255', '233 213 255', '216 180 254', '192 132 252', '168 85 247',
                '147 51 234', '126 34 206', '107 33 168', '88 28 135', '59 7 100'],
 }
-# Shell palette: rose matches the app's primary #b84484 at 600, lilac its secondary tiles.
-ROSE = ['fbf1f6', 'f6e2ed', 'edc6da', 'e0a2c2', 'd07aa8', 'c25a93', 'b84484', '9c386f', '7f2f5c', '64284b', '3d1a2e']
-LILAC = ['f8f3fc', 'efe6f7', 'e0cfee', 'cdb6e6', 'b294d6', '9a78c4', '8463b0', '6f5297', '5a437a', '45335e', '2b1f3b']
-TARGET = {'blue': ROSE, 'sky': ROSE, 'indigo': LILAC, 'violet': LILAC, 'purple': LILAC}
+# Keep level 600 aligned with ShellTheme.PRIMARY. Sky is the secondary hue.
+LAVENDER = ['f4f3ff', 'ebe8fd', 'dcd7fa', 'c4bdf3', 'aaa2e7', '847ad5', '655cb6', '544b9e', '463e86', '39336c', '252241']
+SKY = ['f2f9ff', 'e3f1fe', 'c9e5fc', 'a6d4fb', '81bdf0', '539ad7', '3773ad', '356593', '2e557e', '25466c', '192e4e']
+TARGET = {'blue': LAVENDER, 'sky': SKY, 'indigo': LAVENDER, 'violet': LAVENDER, 'purple': SKY}
 
-MAPPING, ROSE_ONLY = {}, {}
+MAPPING = {}
 for family, values in TAILWIND.items():
     for index, value in enumerate(values):
         key = tuple(int(part) for part in value.split())
         MAPPING[key] = TARGET[family][index]
-        # Glows on the login and setup pages stay in one hue: a rose glow next to a lilac one reads as pink-purple again.
-        ROSE_ONLY[key] = ROSE[index]
 
 _RGB = re.compile(r'rgba?\(\s*(\d{1,3})[\s,]+(\d{1,3})[\s,]+(\d{1,3})\s*(?:[,/]\s*([^)]+?))?\s*\)')
 _HEX = re.compile(r'#([0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b')
@@ -54,7 +52,7 @@ _HEX = re.compile(r'#([0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b')
 def _swap(value):
     """Replace mapped colours inside one declaration value; returns (new value, replaced count)."""
     count = 0
-    table = ROSE_ONLY if 'gradient' in value else MAPPING
+    table = MAPPING
 
     def rgb(match):
         nonlocal count

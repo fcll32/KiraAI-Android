@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import select
 import ssl
+import stat
 import tarfile
 import shutil
 import time
@@ -136,18 +137,51 @@ def digest(path, cancel):
     return value.hexdigest()
 
 
-def download(artifact, cache, cancel, progress=lambda *_: None, opener=None, *, range_bytes=None):
+def download(artifact, cache, cancel, progress=lambda *_: None, opener=None, *, range_bytes=None,
+             before_transfer=None):
     """Resume a bounded number of transient network failures from verified input."""
     if range_bytes is not None and (type(range_bytes) is not int or not CHUNK <= range_bytes <= 4 * 1024 * 1024):
         raise ValueError('Invalid bounded download range')
+    checkpoint(cancel)
+    cache = Path(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / artifact.filename
+    partial = target.with_name(target.name + '.part')
+    if target.is_symlink() or partial.is_symlink():
+        raise ValueError('Runtime download cache must not contain symbolic links')
+    if target.is_file() and target.stat().st_size == artifact.size and digest(target, cancel) == artifact.sha256:
+        checkpoint(cancel)
+        return target
+    context = None
+    def open_response(request):
+        nonlocal context
+        if context is None:
+            try:
+                import certifi
+                context = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                context = ssl.create_default_context()
+        if opener is not None:
+            return opener(request, timeout=_DOWNLOAD_IDLE_SECONDS, context=context)
+        deadline = time.monotonic() + _DOWNLOAD_REQUEST_SECONDS
+        transport = build_opener(_DownloadHTTPSHandler(context, cancel, deadline), _DownloadRedirectHandler())
+        return transport.open(request, timeout=_DOWNLOAD_IDLE_SECONDS)
+
     sources = download_urls(artifact.url)
     for source_index, source in enumerate(sources):
         try:
             while True:
                 for attempt in range(3):
                     checkpoint(cancel)
+                    offset, allocated = _resume_point(artifact, target, partial, cancel)
+                    if offset == artifact.size:
+                        return target
+                    if before_transfer is not None:
+                        before_transfer(artifact.size - allocated)
+                        before_transfer = None
                     try:
-                        result = _download_once(artifact, cache, cancel, progress, opener, range_bytes, source)
+                        result = _download_once(artifact, target, partial, offset, cancel, progress,
+                                                open_response, range_bytes, source)
                         if result is not None:
                             return result
                         break
@@ -168,37 +202,31 @@ def _certificate_error(error):
     return isinstance(error, ssl.SSLCertVerificationError) or isinstance(getattr(error, 'reason', None), ssl.SSLCertVerificationError)
 
 
-def _download_once(artifact, cache, cancel, progress, opener, range_bytes=None, transport_url=None):
-    cache = Path(cache)
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / artifact.filename
-    if target.is_file() and target.stat().st_size == artifact.size and digest(target, cancel) == artifact.sha256:
-        return target
-    partial = target.with_name(target.name + '.part')
-    offset = partial.stat().st_size if partial.exists() else 0
-    if offset >= artifact.size:
-        # Only this exact task-owned artifact cache entry is replaced.
-        partial.unlink()
-        offset = 0
+def _resume_point(artifact, target, partial, cancel):
+    try:
+        info = partial.lstat()
+    except FileNotFoundError:
+        return 0, 0
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('Partial download must be a private regular file')
+    if info.st_size < artifact.size:
+        return info.st_size, min(info.st_size, getattr(info, 'st_blocks', 0) * 512)
+    if info.st_size == artifact.size and _publish_verified(partial, target, artifact, cancel):
+        return artifact.size, 0
+    # Only this exact task-owned artifact cache entry is replaced.
+    partial.unlink()
+    return 0, 0
+
+
+def _download_once(artifact, target, partial, offset, cancel, progress, open_response, range_bytes, transport_url):
     headers = {'User-Agent': 'Kira-Android-Linux-Bootstrap', 'Accept-Encoding': 'identity'}
     end = min(artifact.size - 1, offset + range_bytes - 1) if range_bytes else artifact.size - 1
     if range_bytes:
         headers['Range'] = f'bytes={offset}-{end}'
     elif offset:
         headers['Range'] = f'bytes={offset}-'
-    request = Request(transport_url or artifact.url, headers=headers)
-    try:
-        import certifi
-        context = ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        context = ssl.create_default_context()
-    if opener is None:
-        deadline = time.monotonic() + _DOWNLOAD_REQUEST_SECONDS
-        transport = build_opener(_DownloadHTTPSHandler(context, cancel, deadline), _DownloadRedirectHandler())
-        open_response = transport.open(request, timeout=_DOWNLOAD_IDLE_SECONDS)
-    else:
-        open_response = opener(request, timeout=_DOWNLOAD_IDLE_SECONDS, context=context)
-    with open_response as response:
+    request = Request(transport_url, headers=headers)
+    with open_response(request) as response:
         if urlsplit(response.geturl()).scheme != 'https':
             raise ValueError('Runtime download redirected away from HTTPS')
         status = response.status
@@ -211,32 +239,46 @@ def _download_once(artifact, cache, cancel, progress, opener, range_bytes=None, 
             end = artifact.size - 1
         else:
             raise ValueError(f'Unexpected runtime download status: {status}')
+        read = getattr(response, 'read1', response.read)
+
+        def read_chunk():
+            checkpoint(cancel)
+            data = read(min(CHUNK, end - offset + 2))
+            checkpoint(cancel)
+            if offset + len(data) > end + 1:
+                raise ValueError('Runtime download exceeded its pinned length')
+            return data
+
+        # An empty full response to a Range request must not erase a
+        # resumable prefix before the server has sent replacement bytes.
+        chunk = read_chunk()
+        if not chunk:
+            raise IncompleteRead(b'', end + 1 - offset)
         mode = 'ab' if offset else 'wb'
         with partial.open(mode) as stream:
-            read = getattr(response, 'read1', response.read)
-            while True:
-                checkpoint(cancel)
-                chunk = read(min(CHUNK, end - offset + 2))
-                checkpoint(cancel)
-                if not chunk:
-                    break
-                offset += len(chunk)
-                if offset > end + 1:
-                    raise ValueError('Runtime download exceeded its pinned length')
+            while chunk:
                 stream.write(chunk)
+                offset += len(chunk)
                 progress(offset, artifact.size)
+                chunk = read_chunk()
             stream.flush()
             os.fsync(stream.fileno())
     if offset != end + 1:
-        raise ValueError('Runtime download is incomplete; retry will resume it')
+        raise IncompleteRead(b'', end + 1 - offset)
     if offset != artifact.size:
         return None
+    if _publish_verified(partial, target, artifact, cancel):
+        return target
+    partial.unlink()
+    raise ValueError('Runtime download SHA256 does not match the bundled manifest')
+
+
+def _publish_verified(partial, target, artifact, cancel):
     if digest(partial, cancel) != artifact.sha256:
-        partial.unlink()
-        raise ValueError('Runtime download SHA256 does not match the bundled manifest')
+        return False
     checkpoint(cancel)
     os.replace(partial, target)
-    return target
+    return True
 
 
 def confined(root, relative):

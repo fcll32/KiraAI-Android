@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.text.DateFormat;
@@ -147,7 +146,7 @@ final class KiraBackupManager {
         LinearLayout summary = new LinearLayout(activity);
         summary.setGravity(Gravity.CENTER_VERTICAL);
         summary.setPadding(dp(16), dp(12), dp(16), dp(12));
-        summary.setBackground(folderSurface(24, ShellTheme.SURFACE, ShellTheme.ROSE_SOFT));
+        summary.setBackground(folderSurface(24, ShellTheme.SURFACE, ShellTheme.SURFACE));
         TextView count = text(complete + " / 2", 25);
         count.setTextColor(ShellTheme.ACCENT);
         count.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -191,7 +190,7 @@ final class KiraBackupManager {
         facts.addView(date);
         TextView name = text(entry.file.getName(), 11); name.setTextColor(ShellTheme.MUTED); facts.addView(name);
         row.addView(facts);
-        ShellCards.badge(row, entry.complete ? "已校验 · 可导出" : "待核验 · 请保留原文件", entry.complete ? ShellTheme.TEAL : ShellTheme.ACCENT);
+        ShellCards.badge(row, entry.complete ? "已校验 · 可导出" : "待核验 · 请保留原文件", entry.complete ? ShellTheme.SKY_INK : ShellTheme.ACCENT);
         View divider = new View(activity);
         divider.setBackgroundColor(ShellTheme.LINE);
         LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(-1, dp(1));
@@ -242,13 +241,9 @@ final class KiraBackupManager {
                 if (!entry.complete || !entry.sha.matches("[0-9a-f]{64}")) throw new IOException("Backup is not verified");
                 File directory = RuntimeStatus.directory(activity);
                 File request = new File(directory, "restore-request.json");
-                File temporary = new File(directory, "restore-request.json.tmp");
-                if (Files.isSymbolicLink(directory.toPath()) || Files.isSymbolicLink(request.toPath())
-                    || Files.isSymbolicLink(temporary.toPath())) throw new IOException("Invalid request location");
                 String body = new JSONObject().put("schema", "kira-restore-request/v1")
                     .put("filename", entry.file.getName()).put("sha256", entry.sha).toString();
-                Files.write(temporary.toPath(), body.getBytes(StandardCharsets.UTF_8));
-                Files.move(temporary.toPath(), request.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                RuntimeFiles.publish(request.toPath(), body.getBytes(StandardCharsets.UTF_8), true);
                 ui(() -> { if (dialog != null) dialog.dismiss(); restore.run(); });
             } catch (Exception failure) { ui(() -> message("无法提交恢复，请刷新后重试")); }
         });

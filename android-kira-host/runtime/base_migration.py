@@ -1,24 +1,9 @@
-"""Move KiraAI and NapCat from the active private Debian base to a new one (plan R2B).
+"""Stage and verify a new private Debian base before switching the active binding.
 
-Never started automatically: an existing installation only moves when the host calls
-`migrate` on an explicit user request, and rollback only when it calls `rollback`.
-
-Migration (journal states preparing -> backed_up -> verified -> root_published -> complete):
-1. The source base's KiraAI program (without its venv), host tools, NapCat program and QQ
-   data are copied into a verified backup; KiraAI data lives outside the base and is shared.
-2. The new base is unpacked into a staging directory, the backed-up trees are copied in
-   and re-verified, and `prepare_target` installs system packages and rebuilds the venv
-   there, bound to a throwaway copy of the KiraAI data so the real data is never touched.
-3. Only then is the staging directory published and the base binding switched. The old
-   base is kept unchanged. Every step can be re-run after an interruption.
-
-Rollback (complete -> rollback_copying -> rollback_ready -> rolled_back) switches back to the
-old base and carries NapCat and QQ data written after the migration with it. It is refused
-once the KiraAI program in the new base has changed (an official update): the shared KiraAI
-data may then have a format the old program cannot read, and a KiraAI backup restore is the
-safe way back.
-
-Derived from the R2B prototype that ran on an Android 11 emulator fixture on 2026-11-14.
+KiraAI source and host tools are copied after verification. Rebuild the venv
+and reinstall the pinned SnowLuma packages only if already installed. KiraAI
+data, SnowLuma state and the QQ profile are external binds shared across bases.
+The previous base remains intact. Rollback only changes the base binding.
 """
 from contextlib import contextmanager
 import hashlib
@@ -28,22 +13,19 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import tempfile
-import uuid
 
+from runtime_records import write_json
 from linux_installer import checkpoint, digest, unpack_rootfs
-from runtime_paths import (BASE_BINDING, KIRA_DATA, KIRA_PROGRAM, KIRA_REQUIREMENTS, NAPCAT_DATA, NAPCAT_PENDING,
-                           NAPCAT_PROGRAM, ROOT_MARKER, RuntimePaths, binding_value, bound_base, generation_digest,
+import snowluma_runtime
+from runtime_paths import (BASE_BINDING, KIRA_DATA, KIRA_PROGRAM, KIRA_REQUIREMENTS,
+                           ROOT_MARKER, RuntimePaths, binding_value, bound_base, generation_digest,
                            private_path, read_private_json)
 from storage_space import Allocation, require_space, tar_bytes, tree_size
 
 _COPIED = {
     'kira_program': KIRA_PROGRAM,
     'host_tools': '/opt/kira-host',
-    'napcat_program': NAPCAT_PROGRAM,
-    'napcat_data': NAPCAT_DATA,
 }
-# Written by NapCat and QQ after a migration and carried back by a rollback.
-_CARRIED = ('napcat_program', 'napcat_data')
 _LIMIT = 200_000
 JOURNAL = 'transaction.json'
 
@@ -53,19 +35,10 @@ class MigrationRefused(ValueError):
 
 
 def _write_record(path, value):
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix='migration-record-')
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-            json.dump(value, stream, separators=(',', ':'))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json(path, value, durable=True)
 
 
-def _identity(path, cancel, *, skip_venv=False, copy_to=None):
+def _identity(path, cancel, *, skip_venv=False, copy_to=None, kira_program=False):
     """Hash a tree (optionally while copying it), never following links out of it."""
     rows = []
     root = Path(path)
@@ -119,12 +92,14 @@ def _identity(path, cancel, *, skip_venv=False, copy_to=None):
             rows.append([relative.as_posix(), 'file', mode, info.st_size, sha.hexdigest()])
         elif stat.S_ISLNK(info.st_mode):
             link = os.readlink(current)
-            if (current == root or Path(link).is_absolute() or '\\' in link
+            # Only the official plugin data bind may leave the program tree.
+            bound_data = (skip_venv or kira_program) and relative.as_posix() == 'data' and link == KIRA_DATA
+            if not bound_data and (current == root or Path(link).is_absolute() or '\\' in link
                     or not (current.parent / link).resolve().is_relative_to(root.resolve())):
                 raise ValueError('Migration link escapes its program or data tree')
             rows.append([relative.as_posix(), 'link', link])
             if output is not None:
-                output.symlink_to(link, target_is_directory=current.is_dir())
+                output.symlink_to(link, target_is_directory=bound_data or current.is_dir())
         else:
             raise ValueError('Migration input contains an unsupported special file')
     if copy_to is not None:
@@ -145,8 +120,10 @@ def _source_identities(paths, cancel, backup=None):
 def _verify_backup(backup, identities, cancel):
     if backup.is_symlink() or not backup.is_dir():
         raise ValueError('Migration backup is not an owned private directory')
+    if set(identities) != {*_COPIED, 'kira_data'}:
+        raise ValueError('Unexpected migration backup contents')
     for role, identity in identities.items():
-        if _identity(backup / role, cancel) != identity:
+        if _identity(backup / role, cancel, kira_program=role == 'kira_program') != identity:
             raise ValueError('Migration backup no longer matches its recorded source')
 
 
@@ -212,7 +189,7 @@ def status(home):
 def migrate(home, artifact, archive, cancel, *, exclusive_owner, prepare_target, verify_guest, publish_binding=None):
     """Move the stopped installation to `artifact`'s base under the caller's exclusive execution lease.
 
-    prepare_target(paths, cancel, napcat_present) installs system packages and rebuilds the
+    prepare_target(paths, cancel, snowluma_present) installs system packages and rebuilds the
     venv inside the staged base; verify_guest(paths, cancel) proves the interpreter works.
     """
     with exclusive_owner:
@@ -238,10 +215,12 @@ def _migrate(home, artifact, archive, cancel, prepare_target, verify_guest, publ
             raise MigrationRefused('已经在使用这个基础环境，无需迁移')
         if os.path.lexists(target) or os.path.lexists(backup):
             raise ValueError('Migration target or backup is not owned by a pending transaction')
-        record = {'version': 1, 'state': 'preparing', 'source': binding_value(home, *current),
+        record = {'version': 2, 'state': 'preparing', 'source': binding_value(home, *current),
                   'target': binding_value(home, target, artifact.sha256)}
         _write_record(journal, record)
-    if record['version'] != 1 or record['target'] != binding_value(home, target, artifact.sha256):
+    if record.get('version') != 2:
+        raise MigrationRefused('检测到旧版迁移记录，已保留现有环境，无法复用旧版迁移任务')
+    if record['target'] != binding_value(home, target, artifact.sha256):
         raise ValueError('Migration target identity differs from the transaction')
     if record['state'] in ('rollback_copying', 'rollback_ready', 'rolled_back'):
         raise MigrationRefused('这次迁移已经回退；如需再次迁移，请先清理迁移记录')
@@ -259,8 +238,11 @@ def _migrate(home, artifact, archive, cancel, prepare_target, verify_guest, publ
         return target
 
     source = RuntimePaths(home, prior)
-    if os.path.lexists(source.from_guest(NAPCAT_PENDING)):
-        raise MigrationRefused('本机 NapCat 安装尚未完成，请先完成或取消安装再迁移')
+    installed = snowluma_runtime.metadata(prior)['installed']
+    if os.path.lexists(prior / 'opt/SnowLuma.previous') or (not installed and os.path.lexists(prior / 'opt/SnowLuma')):
+        raise MigrationRefused('SnowLuma 安装尚未完成，请先修复再迁移')
+    if record.get('snowluma_installed', installed) != installed:
+        raise MigrationRefused('备份后 SnowLuma 安装状态已改变，已保留原环境')
     identities = record.get('identities')
     if identities is None:
         copy_bytes = sum(tree_size(source.from_guest(guest), cancel, skip_top_level=('venv',) if role == 'kira_program' else ())
@@ -278,7 +260,7 @@ def _migrate(home, artifact, archive, cancel, prepare_target, verify_guest, publ
                 _verify_backup(backup, identities, cancel)
             else:
                 os.replace(staged, backup)
-            record.update(state='backed_up', identities=identities)
+            record.update(state='backed_up', identities=identities, snowluma_installed=installed)
             _write_record(journal, record)
     _verify_backup(backup, identities, cancel)
     if _source_identities(source, cancel) != identities:
@@ -303,11 +285,12 @@ def _migrate(home, artifact, archive, cancel, prepare_target, verify_guest, publ
                     raise ValueError('Target base already owns a migrated program or data path')
                 if identities[role]['present']:
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    copied = _identity(backup / role, cancel, copy_to=destination)
+                    copied = _identity(backup / role, cancel, copy_to=destination, kira_program=role == 'kira_program')
                     if copied != identities[role]:
                         raise ValueError('Target copy no longer matches its verified backup')
             with _isolated_probe_paths(workspace, stage, backup, identities, cancel) as probe_paths:
-                prepare_target(probe_paths, cancel, identities['napcat_program']['present'])
+                prepare_target(probe_paths, cancel, installed)
+                _verify_bridge(stage, installed)
                 proof = _environment_identity(probe_paths, cancel, verify_guest)
             _verify_target(paths, identities, cancel)
             _write_record(stage / ROOT_MARKER, {'sha256': artifact.sha256, 'version': 1})
@@ -325,6 +308,8 @@ def _migrate(home, artifact, archive, cancel, prepare_target, verify_guest, publ
         if _environment_identity(probe_paths, cancel, verify_guest) != record['environment']:
             raise ValueError('Target dependency identity changed before activation')
     _verify_target(paths, identities, cancel)
+    _verify_bridge(target, installed)
+    _verify_bridge(prior, installed)
     if _source_identities(source, cancel) != identities or bound_base(home) != current:
         raise ValueError('Migration source or active binding changed before activation')
     record['state'] = 'root_published'
@@ -353,21 +338,13 @@ def _tree_bytes(path):
     return total
 
 
-def _remove(path):
-    path = Path(path)
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif os.path.lexists(path):
-        for folder, names, _ in os.walk(path):
-            for name in names:
-                child = Path(folder) / name
-                if not child.is_symlink():
-                    os.chmod(child, 0o700)
-        shutil.rmtree(path)
+def _verify_bridge(root, installed):
+    if snowluma_runtime.metadata(root)['installed'] != installed:
+        raise MigrationRefused('SnowLuma 安装状态与原环境不一致，已取消迁移')
 
 
 def rollback(home, cancel, *, exclusive_owner, publish_binding=None):
-    """Switch back to the base the last completed migration left, keeping later NapCat and QQ writes."""
+    """Switch back to the base the last completed migration left, keeping shared state."""
     with exclusive_owner:
         return _rollback(home, cancel, publish_binding)
 
@@ -379,9 +356,16 @@ def _rollback(home, cancel, publish_binding):
     if current is None:
         raise MigrationRefused('没有已核验的当前基础环境，无法回退')
     found = None
+    active = binding_value(home, *current)
     for workspace in _workspaces(home):
         record = read_private_json(workspace / JOURNAL)
-        if record.get('version') == 1 and record.get('state') in ('complete', 'rollback_copying', 'rollback_ready', 'rolled_back'):
+        if record.get('version') != 2:
+            continue
+        # Workspace names are hashes. Their sort order says nothing about which base is active.
+        if record.get('target') == active and record.get('state') in ('complete', 'rollback_ready'):
+            found = (workspace, record)
+            break
+        if record.get('source') == active and record.get('state') in ('rollback_ready', 'rolled_back'):
             found = (workspace, record)
     if found is None:
         raise MigrationRefused('没有可以回退的迁移')
@@ -393,7 +377,7 @@ def _rollback(home, cancel, publish_binding):
         return source_root
     if current[0] == source_root and record['state'] == 'rollback_ready':
         # The binding switch finished; only the journal update was interrupted.
-        _finish_rollback(workspace, record, journal)
+        _write_record(journal, {**record, 'state': 'rolled_back'})
         return source_root
     if current[0] != target_root or current[1] != record['target']['sha256']:
         raise MigrationRefused('当前使用的不是这次迁移的新基础环境，无法回退')
@@ -409,58 +393,17 @@ def _rollback(home, cancel, publish_binding):
     for role in ('kira_program', 'host_tools'):
         if _identity(source.from_guest(_COPIED[role]), cancel, skip_venv=role == 'kira_program') != identities[role]:
             raise MigrationRefused('旧基础环境在迁移后被改动，无法安全回退')
-    carry = workspace / 'rollback'
-    if record['state'] == 'complete':
-        _remove(carry)
-        carry.mkdir(mode=0o700)
-        carried = {}
-        for role in _CARRIED:
-            carried[role] = _identity(target.from_guest(_COPIED[role]), cancel, copy_to=carry / role)
-            if carried[role]['present'] and _identity(carry / role, cancel) != carried[role]:
-                raise ValueError('Rollback copy differs from the NapCat or QQ data it was made from')
-        record = {**record, 'state': 'rollback_copying', 'carried': carried}
-        _write_record(journal, record)
-        record = {**record, 'state': 'rollback_ready'}
-        _write_record(journal, record)
-    if record['state'] == 'rollback_copying':
-        for role in _CARRIED:
-            if _identity(carry / role, cancel) != record['carried'][role]:
-                raise ValueError('Rollback copy is incomplete; run the rollback again')
-        record = {**record, 'state': 'rollback_ready'}
-        _write_record(journal, record)
-    # Swap the carried NapCat program and QQ data into the old base. Each step can be repeated.
-    replaced = workspace / 'rollback-replaced'
-    replaced.mkdir(mode=0o700, exist_ok=True)
-    for role in _CARRIED:
-        checkpoint(cancel)
-        destination = source.from_guest(_COPIED[role])
-        incoming = carry / role
-        if not os.path.lexists(incoming):
-            if _identity(destination, cancel) != record['carried'][role]:
-                raise ValueError('Rollback lost the carried ' + role)
-            continue
-        if os.path.lexists(destination):
-            aside = replaced / role
-            if os.path.lexists(aside):
-                _remove(aside)
-            os.rename(destination, aside)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(incoming, destination)
-        if _identity(destination, cancel) != record['carried'][role]:
-            raise ValueError('Rolled back ' + role + ' differs from its carried copy')
+    if snowluma_runtime.metadata(source_root)['installed'] != snowluma_runtime.metadata(target_root)['installed']:
+        raise MigrationRefused('两套环境的 SnowLuma 安装状态不同，请先恢复到迁移前的安装状态')
+    record = {**record, 'state': 'rollback_ready'}
+    _write_record(journal, record)
 
     def commit():
+        checkpoint(cancel)
         _write_record(runtime / BASE_BINDING, record['source'])
     if publish_binding is None:
         commit()
     else:
         publish_binding(commit)
-    _finish_rollback(workspace, record, journal)
-    return source_root
-
-
-def _finish_rollback(workspace, record, journal):
     _write_record(journal, {**record, 'state': 'rolled_back'})
-    # The pre-migration NapCat and QQ copies were superseded by the carried ones.
-    _remove(workspace / 'rollback-replaced')
-    _remove(workspace / 'rollback')
+    return source_root

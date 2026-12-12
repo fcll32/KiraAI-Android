@@ -11,15 +11,12 @@ import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -35,7 +32,7 @@ public final class ShellDrawer extends FrameLayout {
 
     private static final int INK = ShellTheme.INK;
     private static final int MUTED = ShellTheme.MUTED;
-    private static final int BLUE = ShellTheme.ACCENT;
+    private static final int WIDTH_DP = 280;
     private final Listener listener;
     private final View scrim;
     private final LinearLayout panel;
@@ -71,94 +68,61 @@ public final class ShellDrawer extends FrameLayout {
         panel = new LinearLayout(context);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setClickable(true);
-        panel.setPadding(dp(18), dp(18), dp(18), dp(14));
-        // 抽屉是一整块淡粉雾面，左缘伸出屏幕，只露出右侧两个圆角。
-        panel.setBackground(new ShellGlass(context, 30, 0xFFFFF8FC, 0xFFF8ECF6).openLeft());
+        panel.setPadding(dp(12), dp(6), dp(12), dp(4));
+        // 雾紫底色延伸到屏幕边缘。
+        panel.setBackground(new ShellGlass(context, 22, 0xFFF8F9FF, 0xFFECF0FC).openLeft());
         panel.setClipToOutline(true);
         ShellTheme.lift(panel, 16);
-        addView(panel, new LayoutParams(dp(300), -1, Gravity.LEFT));
+        addView(panel, new LayoutParams(dp(WIDTH_DP), -1, Gravity.LEFT));
 
         LinearLayout header = new LinearLayout(context);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(0, 0, 0, dp(2));
-        header.setBackgroundColor(Color.TRANSPARENT);
-        LinearLayout brandRow = new LinearLayout(context);
-        brandRow.setGravity(Gravity.CENTER_VERTICAL);
-        // 菜单左上角用 KiraAI 官方图标，与底栏、关于页和桌面图标一致。
-        View badge = ShellIcons.view(context, ShellIcons.CORE);
-        brandRow.addView(badge, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        LinearLayout brandCopy = new LinearLayout(context);
-        brandCopy.setOrientation(LinearLayout.VERTICAL);
-        brandCopy.setPadding(dp(10), 0, 0, 0);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(6), 0, 0, 0);
+        header.addView(ShellIcons.view(context, ShellIcons.CORE), new LinearLayout.LayoutParams(dp(36), dp(36)));
         TextView brand = text("KiraAI", 17, INK);
         brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        brandCopy.addView(brand);
-        TextView brandSub = text("本机运行 · 组件管理", 11, MUTED);
-        LinearLayout.LayoutParams brandSubParams = new LinearLayout.LayoutParams(-1, -2);
-        brandSubParams.topMargin = dp(3);
-        brandCopy.addView(brandSub, brandSubParams);
-        brandRow.addView(brandCopy, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(brandRow, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout heading = new LinearLayout(context);
-        heading.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("工作台菜单", 12, MUTED);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        title.setAccessibilityHeading(true);
-        heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        brand.setAccessibilityHeading(true);
+        brand.setPadding(dp(10), 0, 0, 0);
+        header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
         closeButton = ShellIcons.view(context, ShellIcons.CLOSE);
         closeButton.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         closeButton.setContentDescription("关闭菜单");
         closeButton.setFocusable(true);
         closeButton.setOnClickListener(view -> close());
-        closeButton.setBackground(ripple(ShellTheme.SOFT, 24));
+        closeButton.setBackground(ripple(24));
         ShellDialogs.pressFeedback(closeButton);
-        heading.addView(closeButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        header.addView(heading);
-        View headerRule = new View(context);
-        headerRule.setBackgroundColor(ShellTheme.LINE);
-        LinearLayout.LayoutParams headerRuleParams = new LinearLayout.LayoutParams(-1, dp(1));
-        headerRuleParams.topMargin = dp(12);
-        headerRuleParams.bottomMargin = dp(4);
-        header.addView(headerRule, headerRuleParams);
+        header.addView(closeButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
         panel.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
         ScrollView scroll = new ScrollView(context);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipToPadding(false);
-        scroll.setPadding(0, 0, 0, dp(8));
+        scroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
         LinearLayout tools = new LinearLayout(context);
         tools.setOrientation(LinearLayout.VERTICAL);
-        section(tools, "面板工具");
+        section(tools, "面板工具", ShellTheme.ACCENT);
         tools.addView(action("KiraAI 首次默认令牌", 0, false));
-        tools.addView(action("NapCat 首次默认令牌", 1, false));
+        tools.addView(action("SnowLuma 初始密码", 1, false));
         tools.addView(action("刷新 KiraAI 面板", 2, false));
-        tools.addView(action("刷新 NapCat 面板", 12, false));
-        section(tools, "更新与备份");
+        tools.addView(action("刷新 SnowLuma 面板", 12, false));
+        section(tools, "更新与备份", ShellTheme.APRICOT_INK);
         tools.addView(action("KiraAI 备份管理", 3, false));
-        tools.addView(action("更新 NapCat", 4, false));
-        tools.addView(action("卸载本机 NapCat", 13, false));
+        tools.addView(action("修复 SnowLuma", 4, false));
+        tools.addView(action("卸载本机 SnowLuma", 13, false));
         tools.addView(action("更新 APK", 5, false));
-        section(tools, "日志与后台");
+        section(tools, "日志与设置", ShellTheme.MINT_INK);
         tools.addView(action("环境安装日志", 6, false));
-        tools.addView(action("NapCat 日志", 8, false));
+        tools.addView(action("SnowLuma 日志", 8, false));
         tools.addView(action("后台与电池设置", 9, false));
-        section(tools, "运行设置");
         tools.addView(action("环境变量", 11, false));
-        section(tools, "帮助");
         tools.addView(action("新手引导", 14, false));
         scroll.addView(tools, new ScrollView.LayoutParams(-1, -2));
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        LinearLayout footer = new LinearLayout(context);
-        footer.setOrientation(LinearLayout.VERTICAL);
-        footer.setPadding(dp(14), dp(9), dp(14), 0);
         View divider = new View(context);
         divider.setBackgroundColor(ShellTheme.LINE);
-        footer.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
-        LinearLayout.LayoutParams aboutParams = new LinearLayout.LayoutParams(-1, -2);
-        aboutParams.topMargin = dp(9);
-        footer.addView(action("关于", 10, true), aboutParams);
-        panel.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+        panel.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        panel.addView(action("关于", 10, true));
         applyProgress(0f);
     }
 
@@ -242,7 +206,7 @@ public final class ShellDrawer extends FrameLayout {
         int width = MeasureSpec.getSize(widthMeasureSpec);
         if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED)
             width = getResources().getDisplayMetrics().widthPixels;
-        panelWidth = Math.max(0, Math.min(dp(300), width - dp(32)));
+        panelWidth = Math.max(0, Math.min(dp(WIDTH_DP), width - dp(32)));
         ((LayoutParams) panel.getLayoutParams()).width = panelWidth;
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
         applyProgress(progress);
@@ -255,9 +219,9 @@ public final class ShellDrawer extends FrameLayout {
         super.onDetachedFromWindow();
     }
 
-    private void section(LinearLayout parent, String title) {
-        TextView heading = text(title, 11, MUTED);
-        heading.setPadding(dp(13), dp(16), dp(10), dp(5));
+    private void section(LinearLayout parent, String title, int color) {
+        TextView heading = text(title, 11, color);
+        heading.setPadding(dp(10), dp(6), dp(10), dp(2));
         heading.setLetterSpacing(0);
         heading.setAccessibilityHeading(true);
         parent.addView(heading, new LinearLayout.LayoutParams(-1, -2));
@@ -267,44 +231,30 @@ public final class ShellDrawer extends FrameLayout {
         ActionRow row = new ActionRow(getContext());
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(10), dp(5), dp(9), dp(5));
-        row.setMinimumHeight(dp(about ? 58 : 48));
-        // 每个入口是一张白色小果冻卡；“关于”用同一色相的淡玫瑰区分。
-        ShellGlass face = about ? new ShellGlass(getContext(), 20, 0xFFFDEAF2, 0xFFFADDEA).edge(0xCCFFFFFF)
-            : new ShellGlass(getContext(), 18, 0xFFFFFFFF, 0xFFFFFAFD).edge(0xFFF0DFEB).gloss(0);
-        row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x1A9D5F86), face, surface(Color.WHITE, Color.WHITE, about ? 20 : 18)));
-        ShellTheme.lift(row, about ? 2 : 1);
-        LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
-        spacing.bottomMargin = dp(8);
-        row.setLayoutParams(spacing);
+        row.setPadding(dp(8), dp(4), dp(10), dp(4));
+        row.setMinimumHeight(dp(48));
+        row.setBackground(ripple(12));
         rows.add(row);
         ShellDialogs.pressFeedback(row);
         row.setContentDescription(about ? title + "，版本 " + BuildConfig.VERSION_NAME : title);
-        StatusDot status = new StatusDot(getContext());
-        status.setTag("status-dot-"+index);
-        statusDots.put(index,status);statusRows.put(index,row);titles.put(index,title);
-        row.addView(status,new LinearLayout.LayoutParams(dp(12),dp(28)));
-        View icon = ShellIcons.view(getContext(),ShellIcons.actionKind(index));
-        LinearLayout.LayoutParams iconParams=new LinearLayout.LayoutParams(dp(38),dp(38));iconParams.leftMargin=dp(3);
-        row.addView(icon,iconParams);
-        LinearLayout words = new LinearLayout(getContext());
-        words.setOrientation(LinearLayout.VERTICAL);
-        words.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        LinearLayout.LayoutParams wordParams = new LinearLayout.LayoutParams(0, -2, 1);
-        wordParams.leftMargin = dp(9);
-        row.addView(words, wordParams);
+        row.addView(ShellIcons.view(getContext(), ShellIcons.actionKind(index)),
+            new LinearLayout.LayoutParams(dp(28), dp(28)));
         TextView label = text(title, 14, INK);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        words.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        label.setPadding(dp(10), 0, dp(6), 0);
+        label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        statusRows.put(index, row);
+        titles.put(index, title);
         if (about) {
-            TextView version = text("版本 " + BuildConfig.VERSION_NAME, 11, MUTED);
-            version.setPadding(0, dp(3), 0, 0);
-            words.addView(version, new LinearLayout.LayoutParams(-1, -2));
+            TextView version = text("v" + BuildConfig.VERSION_NAME, 12, MUTED);
+            version.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            row.addView(version);
+        } else if (index != 5 && index != 13 && index != 14) {
+            StatusDot status = new StatusDot(getContext());
+            status.setTag("status-dot-" + index);
+            statusDots.put(index, status);
+            row.addView(status, new LinearLayout.LayoutParams(dp(12), dp(16)));
         }
-        TextView arrow = text("›", 24, MUTED);
-        arrow.setGravity(Gravity.CENTER);
-        arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        row.addView(arrow, new LinearLayout.LayoutParams(dp(22), dp(34)));
         row.setOnClickListener(view -> {
             if (!opened || disposed) return;
             afterClose = () -> listener.onAction(index);
@@ -322,13 +272,9 @@ public final class ShellDrawer extends FrameLayout {
         return text;
     }
 
-    private GradientDrawable surface(int top, int bottom, int radius) {
-        return ShellTheme.surface(getContext(), top, radius, Color.TRANSPARENT);
-    }
-
-    private RippleDrawable ripple(int fill, int radius) {
-        return new RippleDrawable(ColorStateList.valueOf(0x1A9D5F86), surface(fill, fill, radius),
-            surface(Color.WHITE, Color.WHITE, radius));
+    private RippleDrawable ripple(int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(0x1A6966B8), null,
+            ShellTheme.surface(getContext(), Color.WHITE, radius, Color.TRANSPARENT));
     }
 
     private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -345,32 +291,31 @@ public final class ShellDrawer extends FrameLayout {
         }
     }
 
-    /** 白点对应所关联组件/系统设置的真实状态；停用时降低透明度，不伪装成已就绪。 */
+    /** 右侧仅点亮有状态的入口，未运行时仍向读屏提供状态说明。 */
     public void setRuntimeStatus(JSONObject value,boolean live) {
         if(value==null)value=new JSONObject();
-        JSONObject kira=RuntimeStatus.component(value,"kira"),napcat=RuntimeStatus.component(value,"napcat");
-        int core=componentDot(kira,live),bridge=componentDot(napcat,live);
+        JSONObject kira=RuntimeStatus.component(value,"kira"),snowluma=RuntimeStatus.component(value,"snowluma");
+        int core=componentDot(kira,live),bridge=componentDot(snowluma,live);
         String coreLabel="KiraAI："+RuntimeStatus.phase(live || "error".equals(kira.optString("state")) ? kira.optString("state","stopped") : "stopped");
-        String bridgeLabel="NapCat："+RuntimeStatus.napcatPhase(napcat);
+        String bridgeLabel="SnowLuma："+RuntimeStatus.snowlumaPhase(snowluma);
         for(int i=0;i<2;i++) {
-            String component=i==0?"kira":"napcat";
+            String component=i==0?"kira":"snowluma";
             JSONObject history=RuntimeStatus.readJson(new java.io.File(RuntimeStatus.directory(getContext()),"initial-"+component+"-token.json"));
             boolean recorded="recorded".equals(history.optString("state"));
             setDot(i,recorded?2:0,recorded?"已记录首次默认令牌":"首次默认令牌未记录");
         }
         setDot(3,core,coreLabel);setDot(4,bridge,bridgeLabel);
-        setPanelDot(2,kira,live,core,coreLabel);setPanelDot(12,napcat,live,bridge,bridgeLabel);
-        setDot(5,2,"当前应用版本 "+BuildConfig.VERSION_NAME);
+        setPanelDot(2,kira,live,core,coreLabel);setPanelDot(12,snowluma,live,bridge,bridgeLabel);
+        setDot(5,0,"当前应用版本 "+BuildConfig.VERSION_NAME);
         boolean environmentLog=RuntimeStatus.componentLog(getContext(),value,"environment").isFile();
-        boolean napcatLog=RuntimeStatus.componentLog(getContext(),value,"napcat").isFile();
+        boolean snowlumaLog=RuntimeStatus.componentLog(getContext(),value,"snowluma").isFile();
         setDot(6,environmentLog?2:0,environmentLog?"已有安装日志":"安装日志尚未生成");
-        setDot(8,napcatLog?2:0,napcatLog?"已有 NapCat 日志":"NapCat 日志尚未生成");
+        setDot(8,snowlumaLog?2:0,snowlumaLog?"已有 SnowLuma 日志":"SnowLuma 日志尚未生成");
         PowerManager power=getContext().getSystemService(PowerManager.class);
         boolean allowed=power!=null&&power.isIgnoringBatteryOptimizations(getContext().getPackageName());
         setDot(9,allowed?2:0,allowed?"已允许忽略电池优化":"仍受系统电池优化限制");
         boolean custom=new java.io.File(RuntimeStatus.directory(getContext()),"environment.json").isFile();
         setDot(11,custom?2:0,custom?"已有自定义环境变量":"正在使用默认环境变量");
-        setDot(10,2,"版本 "+BuildConfig.VERSION_NAME);
     }
 
     private static int componentDot(JSONObject component,boolean live) {
@@ -395,22 +340,22 @@ public final class ShellDrawer extends FrameLayout {
     }
 
     private void setDot(int action,int state,String description) {
-        StatusDot dot=statusDots.get(action);if(dot==null)return;
-        dot.update(state);dot.setContentDescription(description);
+        StatusDot dot=statusDots.get(action);
+        if (dot!=null) dot.update(state);
         View row=statusRows.get(action);String content=titles.get(action)+"，"+description;
         if(!content.contentEquals(row.getContentDescription()==null?"":row.getContentDescription()))row.setContentDescription(content);
     }
     private final class StatusDot extends View {
         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
         private int state=Integer.MIN_VALUE;
-        StatusDot(Context context){super(context);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);setAlpha(.3f);}
-        void update(int value){if(state==value)return;state=value;setAlpha(state==2?1f:state==1?.7f:state==-1?.55f:.3f);invalidate();}
+        StatusDot(Context context){super(context);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);setAlpha(0f);}
+        void update(int value){if(state==value)return;state=value;setAlpha(state==0 ? 0f : state==1 ? .7f : 1f);invalidate();}
         @Override protected void onDraw(Canvas canvas) {
             float x=getWidth()/2f,y=getHeight()/2f;
-            paint.setStyle(Paint.Style.FILL);paint.setColor(0xFFBB8CA9);canvas.drawCircle(x,y,dp(4.5f),paint);
+            paint.setStyle(Paint.Style.FILL);paint.setColor(state==-1 ? 0xFFAE592C : state==2 ? ShellTheme.MINT_INK : ShellTheme.SKY_INK);canvas.drawCircle(x,y,dp(3.5f),paint);
             paint.setColor(Color.WHITE);
-            canvas.drawCircle(x,y,dp(state==2?2.6f:2.1f),paint);paint.setAlpha(255);
-            if(state==-1){paint.setStyle(Paint.Style.STROKE);paint.setColor(ShellTheme.TEAL);paint.setStrokeWidth(dp(.8f));canvas.drawCircle(x,y,dp(5.3f),paint);}
+            canvas.drawCircle(x,y,dp(state==2?1.5f:2.2f),paint);paint.setAlpha(255);
+            if(state==-1){paint.setStyle(Paint.Style.STROKE);paint.setColor(0xFFAE592C);paint.setStrokeWidth(dp(.8f));canvas.drawCircle(x,y,dp(5.3f),paint);}
         }
     }
 }

@@ -10,45 +10,39 @@ A community Android host for running KiraAI on ARM64 phones.
 
 </div>
 
-## What it does
+## What's new
 
-- Runs KiraAI locally on an Android phone using a Debian PRoot environment.
-- Provides the KiraAI and NapCat panels from one Android app.
-- Includes backup management, runtime status, and optional local NapCat support.
+**KiraAI for Android v1.0.2 (code 23)** runs on ARM64 phones with Android 9 or later. The first launch requires internet access to prepare the Debian PRoot environment.
 
-The current formal community release is version 1.0.1, version code 22, for ARM64 devices running Android 9 or later. First launch needs an internet connection to prepare the runtime. See [release status](RELEASE_STATUS.md) for validation and remaining work.
+- The HUD home screen is now the default. Tap the status bar for details or switch back to the classic layout. The app remembers your choice.
+- New installations use KiraAI v3.4.2. The host reads runtime status in the background and shows progress while a panel loads.
+- SnowLuma v2.4.3 replaces NapCat for local QQ connections. Existing NapCat data stays in its original directory. Sign in to QQ separately in SnowLuma and check your OneBot v11 settings.
 
 ## Download and install
 
-Download the APK from the [v1.0.1 code 22 release](https://github.com/fcll32/KiraAI-Android/releases/tag/v1.0.1-code22).
+[Download the ARM64 APK](https://github.com/fcll32/KiraAI-Android/releases/download/v1.0.2-code23/KiraAI-Host-v1.0.2-code23-arm64.apk) · [Release notes and checksums](https://github.com/fcll32/KiraAI-Android/releases/tag/v1.0.2-code23)
 
-This APK retains the signing certificate used by code 21 and the older 0.6.3 compatibility build. It can update an installation signed with that certificate. If Android reports a signature mismatch, keep the installed app and check its version and signing certificate before changing it.
+The package ID and signing certificate match code 22. Back up your data before updating. If Android reports a signature mismatch, keep the existing installation and check its certificate first.
 
-APK SHA-256:
+**APK SHA-256**
 
 ```text
-8a08b09988bcc297243f96c40fa9089d6d5b339507980f7d65dcd8671c8e4f62
+95c177ae40f8f0995e6e4badf19c169f82b3a49607dd5139ad571871e3802e03
 ```
-
-The release also provides `SHA256SUMS.txt` and a runtime source archive. APKs are distributed as Release assets.
 
 ### In-app updates
 
-Version 1.0.1 uses the public update manifest below and migrates the retired official URL saved by earlier versions. Custom update sources are preserved. Code 21 users can update the manifest field manually to discover this release:
+On code 22, check for updates in the app. If an older build still uses a retired official URL, set the APK update manifest to the following URL and check again. You can keep a custom update source.
 
 ```text
 https://raw.githubusercontent.com/fcll32/KiraAI-Android/main/android-host-update.json
 ```
 
-Check again to save the setting. An installed code 22 build will report that it is already current. You can also download the APK from Releases and select the local APK in the app.
-
 ## Source and build
 
-The release APK corresponds to [release source tag](https://github.com/fcll32/KiraAI-Android/tree/v1.0.1-code22). The repository contains the Android host, its Python runtime, tests, and architecture notes.
+[Tagged source](https://github.com/fcll32/KiraAI-Android/tree/v1.0.2-code23) · [Build instructions](BUILDING.md) · [Validation](RELEASE_STATUS.md) · [Runtime guide](ANDROID_LINUX_RUNTIME.md)
 
-The Android project uses Android SDK 36, JDK 21, Gradle 9.2.1, and Chaquopy 17.2.0. APK preparation also needs the runtime archives and official KiraAI seed described in the project documentation. Local runtime inputs and generated build files are excluded from Git.
-
-See [BUILDING.md](BUILDING.md) for required inputs, the external build workspace and signing. The Windows entry point is `android-kira-host/build.ps1 -Abi arm64`; it defaults to a debug build. A fresh clone is not yet ready for a one-command build. [ANDROID_LINUX_RUNTIME.md](ANDROID_LINUX_RUNTIME.md) and [ANDROID_HOST_REFACTOR_PLAN.md](ANDROID_HOST_REFACTOR_PLAN.md) contain architecture and historical validation notes.
+The project uses Android SDK 36, JDK 21, Gradle 9.2.1 and Chaquopy 17.2.0. Prepare the external runtime archives and upstream source before building. The release includes dependency sources, build records and checksums.
 
 ## Licensing
 
@@ -58,3 +52,5 @@ The host's original source code is licensed under [MIT](LICENSE). KiraAI itself 
 
 - [KiraAI](https://github.com/xxynet/KiraAI)
 - [KiraAI documentation](https://github.com/KiraAI-Dev/kira-ai-docs)
+
+- [SnowLuma v2.4.3](https://github.com/xxynet/SnowLuma/releases/tag/v2.4.3)

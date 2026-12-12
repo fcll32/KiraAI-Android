@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parents[1]
 PIP_WHEEL = 'pip-26.3-py3-none-any.whl'
@@ -84,6 +84,81 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(parser.feed(b'Using cached package.whl (2 MB)\n')[-1]['transfer_kind'], 'resolve')
         self.assertEqual(parser.feed(b'Installing collected packages: package\n')[-1]['transfer_kind'], 'install')
         self.assertEqual(safe_filename('https://token:secret@example.invalid/a/../../unsafe%0Apassword.whl?key=private'), 'Python 依赖')
+
+    def test_command_publishes_latest_progress_once_per_poll(self):
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        def spawn(*args):
+            log = args[-1]
+            log.write(b'Downloading demo.whl\n')
+            for done in range(1, 129):
+                log.write(f'Progress {done} of 128\r'.encode())
+            return process, 'fixture-run'
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            boot.state(home, 'starting', '下载依赖', 65, stage='python_dependencies')
+            with (patch.object(boot, '_spawn', side_effect=spawn), patch.object(boot, '_cleanup_owned'),
+                  patch.object(boot, '_atomic_json', wraps=boot._atomic_json) as write,
+                  (home / 'install.log').open('wb', buffering=0) as log):
+                boot._command('/native', home, home, {}, ['/python', '-m', 'pip', 'install'], log)
+            updates = [call.args[1] for call in write.call_args_list]
+            self.assertEqual(len(updates), 3)
+            initial, latest, finished = updates
+            self.assertEqual(initial['transfer_kind'], 'resolve')
+            self.assertTrue(latest['transfer_active'])
+            self.assertEqual(latest['transfer_label'], 'demo.whl')
+            self.assertEqual(latest['transfer_percent'], 100)
+            self.assertTrue(finished['transfer_complete'])
+            self.assertFalse(finished['transfer_active'])
+            self.assertEqual(finished['transfer_done_bytes'], 128)
+            self.assertEqual(finished['progress'], 65)
+
+    def test_completed_command_drains_backlog_and_final_line_without_newline(self):
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        def spawn(*args):
+            log = args[-1]
+            log.write(b'Downloading demo.whl\nProgress 1 of 100\n')
+            log.write((b'x' * 1023 + b'\n') * 600)
+            log.write(b'Progress 100 of 100')
+            return process, 'fixture-run'
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with (patch.object(boot, '_spawn', side_effect=spawn), patch.object(boot, '_cleanup_owned'),
+                  patch.object(boot, '_atomic_json', wraps=boot._atomic_json) as write,
+                  (home / 'install.log').open('wb', buffering=0) as log):
+                boot._command('/native', home, home, {}, ['/python', '-m', 'pip', 'install'], log)
+            self.assertEqual(write.call_count, 3)
+            finished = write.call_args.args[1]
+            self.assertTrue(finished['transfer_complete'])
+            self.assertEqual(finished['transfer_label'], 'demo.whl')
+            self.assertEqual(finished['transfer_percent'], 100)
+
+    def test_terminal_status_error_still_cleans_up_owned_process(self):
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        def report(*args, **event):
+            if event['transfer_complete']:
+                raise ValueError('invalid terminal status')
+        with (tempfile.TemporaryDirectory() as directory, patch.object(boot, 'state', side_effect=report),
+              patch.object(boot, '_spawn', return_value=(process, 'fixture-run')),
+              patch.object(boot, '_cleanup_owned') as cleanup):
+            home = Path(directory)
+            with self.assertRaisesRegex(ValueError, 'invalid terminal status'):
+                boot._command('/native', home, home, {}, ['/python', '-m', 'pip', 'install'], None)
+            cleanup.assert_called_once_with(process, home, 'fixture-run', None)
+
+    def test_command_without_progress_skips_status_file(self):
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(boot, '_spawn', return_value=(process, 'fixture-run')),
+              patch.object(boot, '_cleanup_owned'), patch.object(boot, '_read_json') as read):
+            home = Path(directory)
+            boot._command('/native', home, home, {}, ['/usr/bin/env', 'true'], None)
+            read.assert_not_called()
 
     def test_log_tail_excludes_old_output_and_handles_append_and_truncation(self):
         with tempfile.TemporaryDirectory() as directory:

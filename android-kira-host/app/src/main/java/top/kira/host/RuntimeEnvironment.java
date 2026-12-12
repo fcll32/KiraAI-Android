@@ -5,14 +5,13 @@ import org.json.JSONObject;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.TreeMap;
 
 /** Private guest-process settings. Values are data, never shell source. */
 final class RuntimeEnvironment {
-    private static final int MAX_BYTES = 65536;
+    private static final int MAX_BYTES = RuntimeFiles.JSON_LIMIT;
     static final String DEFAULT_TEXT = "KIRA_TELEMETRY_ENABLED=0";
 
     private static File file(Context context) {
@@ -33,7 +32,7 @@ final class RuntimeEnvironment {
         if (!source.exists()) return DEFAULT_TEXT;
         if (Files.isSymbolicLink(source.toPath()) || !source.isFile() || source.length() > MAX_BYTES)
             throw new IllegalArgumentException("已保存的环境变量文件无效或超过64KiB。");
-        byte[] bytes = Files.readAllBytes(source.toPath());
+        byte[] bytes = RuntimeFiles.read(source.toPath(), MAX_BYTES);
         if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("环境变量合计不能超过64KiB。");
         String encoded = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
         JSONObject object = new JSONObject(encoded);
@@ -74,13 +73,6 @@ final class RuntimeEnvironment {
         }
         byte[] bytes = (object.toString(2) + "\n").getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("环境变量合计不能超过64KiB。");
-        File destination = file(context);
-        File directory = destination.getParentFile();
-        if (!directory.isDirectory() && !directory.mkdirs()) throw new java.io.IOException("无法保存环境变量。");
-        File temporary = new File(directory, "environment.json.tmp");
-        try {
-            Files.write(temporary.toPath(), bytes);
-            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } finally { Files.deleteIfExists(temporary.toPath()); }
+        RuntimeFiles.publish(file(context).toPath(), bytes, false);
     }
 }

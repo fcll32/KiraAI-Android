@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
 import base_migration as migration
+import snowluma_runtime as snow
 import host_runtime as runtime
 from linux_installer import Artifact, InstallationCancelled
 from runtime_paths import BASE_BINDING, ROOT_MARKER, RuntimePaths, binding_value, bound_base
@@ -39,12 +40,16 @@ class BaseMigrationTests(unittest.TestCase):
         self.files = {
             'opt/KiraAI/main.py': b'official kira', 'opt/KiraAI/requirements.txt': b'aiohttp==3\n',
             'opt/KiraAI/plugins/user.py': b'user plugin', 'opt/kira-host/wheels/pip.whl': b'wheel',
-            'root/Napcat/opt/QQ/qq': b'qq binary', 'root/Napcat/opt/QQ/napcat/config/webui.json': b'{"token":"t"}',
-            'root/.config/QQ/login.db': b'qq login'}
+        }
+        self.install_bridge(self.source)
+        self.write(self.source / 'root/Napcat/legacy', b'old')
+        self.write(self.state / 'snowluma/qq-home/login.db', b'qq login')
+        self.write(self.state / 'snowluma/config/webui.json', b'{"token":"t"}')
         for name, body in self.files.items():
             self.write(self.source / name, body)
         self.write(self.source / 'opt/KiraAI/venv/bin/python', b'old interpreter')
         self.write(self.home / 'kira-core/chat.db', b'chat history')
+        os.symlink('/var/lib/kira', self.source / 'opt/KiraAI/data')
         os.symlink('main.py', self.source / 'opt/KiraAI/entry.py')
         # The new base: a small rootfs archive with a fixed identity.
         archive = Path(self.temp.name) / 'new-base.tar.gz'
@@ -63,8 +68,23 @@ class BaseMigrationTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
 
-    def prepare_target(self, paths, cancel, napcat_present):
-        self.prepared.append((paths.root, napcat_present))
+    def install_bridge(self, root):
+        program = root / 'opt/SnowLuma'
+        self.write(program / snow.INSTALL_MARKER, json.dumps({'version': snow.VERSION, 'qq_version': snow.QQ_VERSION}).encode())
+        native = 'x64' if snow._arch() == 'amd64' else 'arm64'
+        for name in ('index.mjs', 'check-node-version.cjs', 'client/index.html',
+                     f'native/snowluma-linux-{native}.node', f'native/snowluma-linux-{native}.so',
+                     f'native/websocket-linux-{native}.node'):
+            self.write(program / name, b'bridge')
+        self.write(root / 'opt/QQ/qq', b'qq')
+        self.write(root / 'usr/share/novnc/vnc.html', b'viewer')
+        for name in ('config', 'logs'):
+            (program / name).symlink_to(snow.STATE_GUEST + '/' + name)
+
+    def prepare_target(self, paths, cancel, snowluma_present):
+        if snowluma_present:
+            self.install_bridge(paths.root)
+        self.prepared.append((paths.root, snowluma_present))
         self.assertNotEqual(paths.data, self.home / 'kira-core')
         self.write(paths.from_guest('/opt/KiraAI/venv/bin/python'), b'new interpreter')
 
@@ -98,6 +118,7 @@ class BaseMigrationTests(unittest.TestCase):
         self.assertEqual(os.readlink(self.target / 'opt/KiraAI/entry.py'), 'main.py')
         self.assertEqual((self.target / 'opt/KiraAI/venv/bin/python').read_bytes(), b'new interpreter')
         self.assertEqual((self.target / 'etc/os-release').read_bytes(), b'ID=debian\nVERSION_ID=13\n')
+        self.assertFalse((self.target / 'root/Napcat').exists())
         self.assertEqual(self.tree(self.source), before)
         self.assertEqual((self.home / 'kira-core/chat.db').read_bytes(), b'chat history')
         self.assertEqual(self.journal()['state'], 'complete')
@@ -107,19 +128,42 @@ class BaseMigrationTests(unittest.TestCase):
         # Running it again only confirms the finished migration.
         self.assertEqual(self.migrate(), self.target)
 
+    def test_no_bridge_is_installed_just_because_a_legacy_directory_exists(self):
+        (self.source / 'opt/SnowLuma').rename(self.source / 'opt/unused')
+        self.migrate()
+        self.assertEqual([present for _, present in self.prepared], [False])
+        self.assertFalse((self.target / 'root/Napcat').exists())
+        self.assertFalse((self.target / 'opt/SnowLuma').exists())
+        self.assertEqual(os.readlink(self.target / 'opt/KiraAI/data'), '/var/lib/kira')
+
+    def test_migration_rejects_other_guest_absolute_links(self):
+        os.symlink('/var/lib/kira', self.source / 'opt/KiraAI/plugins/unsafe')
+        with self.assertRaisesRegex(ValueError, 'Migration link escapes'):
+            self.migrate()
+        self.assertEqual(bound_base(self.home)[0], self.source)
+
+    def test_bad_bridge_config_binding_prevents_switch(self):
+        def broken(paths, cancel, installed):
+            self.prepare_target(paths, cancel, installed)
+            (paths.root / 'opt/SnowLuma/config').unlink()
+        with self.assertRaisesRegex(migration.MigrationRefused, '安装状态与原环境不一致'):
+            self.migrate(prepare_target=broken)
+        self.assertEqual(bound_base(self.home)[0], self.source)
+
     def test_refusals_change_nothing(self):
         before = self.tree(self.source)
-        pending = self.source / '.napcat-host-pending.json'
-        pending.write_text('{}')
-        with self.assertRaisesRegex(migration.MigrationRefused, 'NapCat 安装尚未完成'):
+        pending = self.source / 'opt/SnowLuma.previous'
+        pending.mkdir()
+        with self.assertRaisesRegex(migration.MigrationRefused, 'SnowLuma 安装尚未完成'):
             self.migrate()
-        pending.unlink()
+        pending.rmdir()
         self.assertEqual(bound_base(self.home)[0], self.source)
         self.assertFalse(self.target.exists())
         same = Artifact('old', 'https://example.invalid/old', bound_base(self.home)[1], 1)
         with self.assertRaisesRegex(migration.MigrationRefused, '无需迁移'):
             migration.migrate(self.home, same, self.archive, self.cancel, exclusive_owner=nullcontext(),
                               prepare_target=self.prepare_target, verify_guest=self.verify_guest)
+        self.assertFalse((self.target / 'root/Napcat').exists())
         self.assertEqual(self.tree(self.source), before)
         self.assertEqual(bound_base(self.home)[0], self.source)
 
@@ -141,8 +185,8 @@ class BaseMigrationTests(unittest.TestCase):
         self.assertEqual(self.migrate(), self.target)
 
     def test_cancelled_before_the_switch_keeps_the_old_base_active(self):
-        def cancel_while_preparing(paths, cancel, napcat_present):
-            self.prepare_target(paths, cancel, napcat_present)
+        def cancel_while_preparing(paths, cancel, snowluma_present):
+            self.prepare_target(paths, cancel, snowluma_present)
             self.cancel.set()
         with self.assertRaises(InstallationCancelled):
             self.migrate(prepare_target=cancel_while_preparing)
@@ -154,14 +198,14 @@ class BaseMigrationTests(unittest.TestCase):
         self.assertEqual(self.migrate(), self.target)
 
     def test_a_target_copy_damaged_before_publish_is_never_activated(self):
-        def damage(paths, cancel, napcat_present):
-            self.prepare_target(paths, cancel, napcat_present)
-            paths.from_guest('/root/.config/QQ/login.db').write_bytes(b'damaged during preparation')
+        def damage(paths, cancel, snowluma_present):
+            self.prepare_target(paths, cancel, snowluma_present)
+            paths.from_guest('/opt/KiraAI/plugins/user.py').write_bytes(b'damaged during preparation')
         with self.assertRaisesRegex(ValueError, 'differs from the verified backup'):
             self.migrate(prepare_target=damage)
         self.assertEqual(bound_base(self.home)[0], self.source)
         self.assertFalse(self.target.exists())
-        self.assertEqual((self.source / 'root/.config/QQ/login.db').read_bytes(), b'qq login')
+        self.assertEqual((self.state / 'snowluma/qq-home/login.db').read_bytes(), b'qq login')
 
     def test_a_process_killed_between_publish_and_switch_finishes_on_the_next_run(self):
         def die(commit):
@@ -183,15 +227,15 @@ class BaseMigrationTests(unittest.TestCase):
             self.migrate()
         self.assertEqual(bound_base(self.home)[0], self.source)
 
-    def test_rollback_returns_to_the_old_base_with_later_napcat_and_qq_writes(self):
+    def test_rollback_returns_to_the_old_base_with_later_snowluma_and_qq_writes(self):
         self.migrate()
-        (self.target / 'root/.config/QQ/login.db').write_bytes(b'qq login after migration')
-        (self.target / 'root/Napcat/opt/QQ/napcat/config/webui.json').write_bytes(b'{"token":"changed"}')
+        (self.state / 'snowluma/qq-home/login.db').write_bytes(b'qq login after migration')
+        (self.state / 'snowluma/config/webui.json').write_bytes(b'{"token":"changed"}')
         self.write(self.home / 'kira-core/chat.db', b'chat written after migration')
         self.assertEqual(self.rollback(), self.source)
         self.assertEqual(bound_base(self.home)[0], self.source)
-        self.assertEqual((self.source / 'root/.config/QQ/login.db').read_bytes(), b'qq login after migration')
-        self.assertEqual((self.source / 'root/Napcat/opt/QQ/napcat/config/webui.json').read_bytes(), b'{"token":"changed"}')
+        self.assertEqual((self.state / 'snowluma/qq-home/login.db').read_bytes(), b'qq login after migration')
+        self.assertEqual((self.state / 'snowluma/config/webui.json').read_bytes(), b'{"token":"changed"}')
         self.assertEqual((self.source / 'opt/KiraAI/venv/bin/python').read_bytes(), b'old interpreter')
         self.assertEqual((self.home / 'kira-core/chat.db').read_bytes(), b'chat written after migration')
         self.assertEqual(self.journal()['state'], 'rolled_back')
@@ -210,7 +254,7 @@ class BaseMigrationTests(unittest.TestCase):
 
     def test_an_interrupted_rollback_finishes_on_the_next_run(self):
         self.migrate()
-        (self.target / 'root/.config/QQ/login.db').write_bytes(b'newer login')
+        (self.state / 'snowluma/qq-home/login.db').write_bytes(b'newer login')
         def die(commit):
             raise Killed()
         with self.assertRaises(Killed):
@@ -218,8 +262,14 @@ class BaseMigrationTests(unittest.TestCase):
         self.assertEqual(bound_base(self.home)[0], self.target)
         self.assertEqual(self.journal()['state'], 'rollback_ready')
         self.assertEqual(self.rollback(), self.source)
-        self.assertEqual((self.source / 'root/.config/QQ/login.db').read_bytes(), b'newer login')
+        self.assertEqual((self.state / 'snowluma/qq-home/login.db').read_bytes(), b'newer login')
         self.assertEqual(self.journal()['state'], 'rolled_back')
+
+    def test_rollback_follows_the_active_binding_not_hash_order(self):
+        self.migrate()
+        unrelated = self.state / 'migrations' / ('f' * 64) / migration.JOURNAL
+        self.write(unrelated, json.dumps({'version': 2, 'state': 'complete', 'target': {}}).encode())
+        self.assertEqual(self.rollback(), self.source)
 
     def test_rollback_without_a_migration_is_refused(self):
         with self.assertRaisesRegex(migration.MigrationRefused, '没有可以回退'):

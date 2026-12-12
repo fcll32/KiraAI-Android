@@ -20,7 +20,6 @@ final class ShellAccordion extends LinearLayout {
     private final ArrayList<LinearLayout> headers = new ArrayList<>();
     private final ArrayList<View> bodies = new ArrayList<>();
     private final ArrayList<TextView> summaries = new ArrayList<>();
-    private final ArrayList<TextView> actions = new ArrayList<>();
     private final ArrayList<View> arrows = new ArrayList<>();
     private final ArrayList<String> titles = new ArrayList<>();
     private ViewGroup transitionScene;
@@ -34,23 +33,19 @@ final class ShellAccordion extends LinearLayout {
         setClipToPadding(false);
     }
 
-    void addItem(String mark, String title, String summary, int accent, View body) {
+    void addItem(int iconKind, String title, String summary, View body) {
         Context context = getContext();
         LinearLayout card = new LinearLayout(context);
         card.setOrientation(VERTICAL);
         card.setClipToOutline(true);
-        card.setBackground(ShellTheme.frost(context, 24));
+        card.setBackground(ShellTheme.frost(context, 17).tint(ShellIcons.highlight(iconKind)));
         card.setOutlineAmbientShadowColor(ShellTheme.SHADE); card.setOutlineSpotShadowColor(ShellTheme.SHADE);
         LinearLayout header = new LinearLayout(context);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setMinimumHeight(dp(76));
-        int iconKind = "01".equals(mark) ? ShellIcons.ENVIRONMENT : "◎".equals(mark) ? ShellIcons.DEVICE
-            : "02".equals(mark) ? ShellIcons.CORE : "03".equals(mark) ? ShellIcons.CONNECT
-            : "▢".equals(mark) ? ShellIcons.BATTERY : "≡".equals(mark) ? ShellIcons.LOG : ShellIcons.SETTINGS;
         View marker = ShellIcons.view(context, iconKind);
-        header.addView(marker, new LayoutParams(dp(42), dp(42)));
+        header.addView(marker, new LayoutParams(dp(32), dp(32)));
         LinearLayout copy = new LinearLayout(context); copy.setOrientation(VERTICAL);
-        TextView heading = ShellCards.text(context, title, 15, ShellTheme.INK);
+        TextView heading = ShellCards.text(context, title, 14, ShellTheme.INK);
         heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         copy.addView(heading, new LayoutParams(-1, -2));
         TextView note = ShellCards.text(context, summary, 12, ShellTheme.MUTED);
@@ -58,25 +53,17 @@ final class ShellAccordion extends LinearLayout {
         copy.addView(note, noteParams);
         LayoutParams copyParams = new LayoutParams(0, -2, 1); copyParams.leftMargin = dp(10);
         header.addView(copy, copyParams);
-        // 展开提示收进一枚同色果冻胶囊；箭头是圆头折线，翻转时不依赖字体里的符号。
-        LinearLayout affordance = new LinearLayout(context); affordance.setGravity(Gravity.CENTER_VERTICAL);
-        affordance.setPadding(dp(11), 0, dp(10), 0);
-        affordance.setBackground(ShellTheme.surface(context, accent & 0x00FFFFFF | 0x1A000000, 100, 0xB3FFFFFF));
-        TextView command = ShellCards.text(context, "展开", 11, accent);
-        command.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        command.setGravity(Gravity.CENTER); command.setIncludeFontPadding(false); command.setLineSpacing(0, 1);
-        affordance.addView(command, new LayoutParams(-2, -2));
-        View arrow = new Chevron(context, accent);
-        LayoutParams arrowParams = new LayoutParams(dp(11), dp(11)); arrowParams.leftMargin = dp(5);
-        affordance.addView(arrow, arrowParams);
-        LayoutParams commandParams = new LayoutParams(-2, dp(30)); commandParams.leftMargin = dp(8);
-        header.addView(affordance, commandParams);
+        View arrow = new Chevron(context, ShellIcons.ink(iconKind));
+        arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LayoutParams arrowParams = new LayoutParams(dp(13), dp(13));
+        arrowParams.leftMargin = dp(8);
+        header.addView(arrow, arrowParams);
         card.addView(header, new LayoutParams(-1, -2));
         body.setVisibility(GONE);
         card.addView(body, new LayoutParams(-1, -2));
         final int index = bodies.size();
         cards.add(card); headers.add(header); bodies.add(body); summaries.add(note);
-        actions.add(command); arrows.add(arrow); titles.add(title);
+        arrows.add(arrow); titles.add(title);
         header.setFocusable(true);
         header.setOnClickListener(view -> toggle(index));
         ShellDialogs.pressFeedback(header);
@@ -84,7 +71,6 @@ final class ShellAccordion extends LinearLayout {
         header.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         copy.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         marker.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        affordance.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         addView(card, new LayoutParams(-1, -2));
         applyState(false);
     }
@@ -125,19 +111,20 @@ final class ShellAccordion extends LinearLayout {
             LinearLayout card = cards.get(i), header = headers.get(i);
             boolean open = spread && expanded == i;
             LayoutParams params = (LayoutParams)card.getLayoutParams();
-            // 收起时尽量叠紧：上一层只露出图标和标题所在的 54dp（仍高于 48dp 最小触摸高度），绝不覆盖文字或按钮。
-            int inset = spread ? 0 : (count - i - 1) * dp(6);
+            // 只叠住上一张底部的留白，末张没有重叠，所有标题均保留 48dp 点击区域。
+            int overlap = spread ? 0 : dp(14);
+            int tail = i == count - 1 ? 0 : overlap;
+            int inset = spread ? 0 : (count - i - 1) * dp(5);
             params.leftMargin = inset; params.rightMargin = inset;
-            params.topMargin = i == 0 ? dp(2) : spread ? dp(10) : -dp(22);
+            params.topMargin = i == 0 ? dp(2) : spread ? dp(6) : -overlap;
             params.bottomMargin = i == count - 1 ? dp(3) : 0;
             card.setLayoutParams(params);
-            card.setElevation(dp(spread ? 3 : 3 + i * 2));
-            header.setPadding(dp(14), dp(10), dp(12), dp(spread ? 10 : 24));
+            card.setElevation(dp(spread ? 2 : 2 + i));
+            header.setMinimumHeight(dp(48) + tail);
+            header.setPadding(dp(12), dp(8), dp(16), dp(8) + tail);
             summaries.get(i).setVisibility(spread ? VISIBLE : GONE);
             bodies.get(i).setVisibility(open ? VISIBLE : GONE);
             header.setSelected(open);
-            String action = open ? "收起" : spread ? "查看" : "展开";
-            actions.get(i).setText(action);
             header.setContentDescription(titles.get(i) + (open ? "，收起叠卡" : spread ? "，查看操作" : "，展开叠卡"));
             View arrow = arrows.get(i); arrow.animate().cancel();
             if (animate) arrow.animate().rotation(open ? 180 : 0).setDuration(ShellTheme.PANEL).setInterpolator(ShellTheme.ENTER).start();
@@ -155,7 +142,7 @@ final class ShellAccordion extends LinearLayout {
     private int dp(int value) { return ShellTheme.dp(getContext(), value); }
 
     /** Decorative round-capped chevron; the header owns the touch target and the spoken label. */
-    private static final class Chevron extends View {
+    static final class Chevron extends View {
         private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Path path = new android.graphics.Path();
         Chevron(Context context, int color) {

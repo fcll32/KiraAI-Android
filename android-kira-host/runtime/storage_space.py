@@ -1,14 +1,13 @@
 """Measure private data and check additional disk space before owned writes."""
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import tarfile
-import tempfile
 
-from linux_installer import MAX_ROOTFS_BYTES, MAX_ROOTFS_FILES, checkpoint, digest
+from runtime_records import write_json
+from linux_installer import MAX_ROOTFS_BYTES, MAX_ROOTFS_FILES, checkpoint, member_path
 
 
 BLOCK_ESTIMATE = 4096
@@ -108,38 +107,18 @@ def _volume_totals(allocations, cancel):
 
 
 def _write_report(path, report):
-    temporary = None
     try:
-        fd, name = tempfile.mkstemp(prefix='.space-', suffix='.tmp', dir=path.parent)
-        temporary = Path(name)
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(report, stream, ensure_ascii=False)
-        os.replace(temporary, path)
+        write_json(path, report)
     except OSError:
-        # A full disk can also refuse the diagnostic file. Keep the original decision.
+        # A full disk can also refuse the diagnostic. Preserve the original decision.
         pass
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
-def download_bytes(artifact, cache, cancel):
-    target = Path(cache) / artifact.filename
-    partial = target.with_name(target.name + '.part')
-    if target.is_symlink() or partial.is_symlink():
-        raise ValueError('Runtime download cache must not contain symbolic links')
-    if target.is_file() and target.stat().st_size == artifact.size and digest(target, cancel) == artifact.sha256:
-        return 0
-    resumed = 0
-    if partial.is_file():
-        info = partial.stat()
-        if info.st_nlink == 1:
-            resumed = min(info.st_size, getattr(info, 'st_blocks', 0) * 512)
-    # An oversize part is discarded by the downloader before any new writes.
-    return artifact.size - min(artifact.size, resumed)
+def download_check(action, cache, cancel, report):
+    """Called by the downloader once it knows how many uncached bytes remain."""
+    def check(remaining):
+        require_space(action, [Allocation('download', cache, remaining)], cancel, report)
+    return check
 
 
 def tree_size(path, cancel, *, skip_top_level=()):
@@ -180,7 +159,7 @@ def tree_size(path, cancel, *, skip_top_level=()):
     return {'logical_bytes': logical, 'allocated_bytes': allocated, 'copy_bytes': copy}
 
 
-def tar_bytes(path, cancel):
+def tar_bytes(path, cancel, *, strip_components=0):
     total = logical = 0
     sizes, hardlinks = {}, []
     with tarfile.open(path, 'r:*') as archive:
@@ -191,12 +170,26 @@ def tar_bytes(path, cancel):
             total += estimated_bytes(size)
             if count > MAX_ROOTFS_FILES or logical > MAX_ROOTFS_BYTES:
                 raise ValueError('Runtime archive exceeds installation limits')
-            if member.isfile():
-                sizes[member.name.lstrip('./')] = size
-            elif member.islnk():
-                hardlinks.append(member.linkname.lstrip('./'))
-    # The extractor can fall back to copying hard links on unsupported filesystems.
-    return total + sum(estimated_bytes(sizes.get(name, 0)) for name in hardlinks)
+            if member.isfile() or member.islnk():
+                name = member_path(member.name, strip_components)
+                if name is None:
+                    continue
+                key = name.as_posix()
+                if member.islnk():
+                    source = member_path(member.linkname, strip_components)
+                    if source is None:
+                        raise ValueError('Invalid runtime hardlink')
+                    hardlinks.append((key, source.as_posix()))
+                else:
+                    sizes[key] = size
+    # The extractor installs deferred links in archive order. On a filesystem
+    # without hard links, each copy can itself be the source of the next copy.
+    for name, source in hardlinks:
+        checkpoint(cancel)
+        size = sizes.get(source, 0)
+        total += estimated_bytes(size)
+        sizes[name] = size
+    return total
 
 
 def zip_bytes(archive, cancel):

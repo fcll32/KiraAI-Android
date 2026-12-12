@@ -1,13 +1,12 @@
 """Durable per-component intent and bounded recovery decisions."""
 
-import json
 import os
 from pathlib import Path
-import stat
-import uuid
+from runtime_records import write_json
+from runtime_paths import read_private_json
 
 
-COMPONENTS = ('kira', 'napcat')
+COMPONENTS = ('kira', 'snowluma')
 RECOVERY_DELAYS = (1, 4)
 STABLE_SECONDS = 300
 _EMPTY = {'wanted': None, 'revision': 0, 'attempts': 0, 'blocked': None}
@@ -20,23 +19,16 @@ class RuntimeIntent:
         self.values = self._read()
 
     def _read(self):
-        if self.path.is_symlink():
-            raise ValueError('Unsafe runtime intent path')
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         try:
-            fd = os.open(self.path, flags)
+            payload = read_private_json(self.path, 2048)
         except FileNotFoundError:
             return {name: dict(_EMPTY) for name in COMPONENTS}
-        with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError('Runtime intent is not a regular file')
-            raw = stream.read(2049)
-        if len(raw) > 2048:
-            raise ValueError('Runtime intent exceeds its size limit')
-        payload = json.loads(raw.decode('utf-8'))
         if not isinstance(payload, dict) or type(payload.get('schema')) is not int or payload['schema'] != 1:
             raise ValueError('Invalid runtime intent schema')
         values = payload.get('components')
+        # Preserve stop/recovery decisions across the bridge key change.
+        if isinstance(values, dict) and set(values) == {'kira', 'napcat'}:
+            values['snowluma'] = values.pop('napcat')
         if not isinstance(values, dict) or set(values) != set(COMPONENTS):
             raise ValueError('Invalid runtime intent components')
         for value in values.values():
@@ -54,18 +46,7 @@ class RuntimeIntent:
         values = {name: {**value, **changes.get(name, {})} for name, value in self.values.items()}
         if values == self.values:
             return
-        temporary = self.path.with_name(self.path.name + '.' + uuid.uuid4().hex + '.tmp')
-        try:
-            with temporary.open('x', encoding='utf-8') as stream:
-                json.dump({'schema': 1, 'components': values}, stream, separators=(',', ':'))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+        write_json(self.path, {'schema': 1, 'components': values}, durable=True)
         self.values = values
 
     def stop_all(self):

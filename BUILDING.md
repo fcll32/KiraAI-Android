@@ -39,12 +39,12 @@ The root of the external build copy must contain `android-kira-host/` and this p
     pip/...
     licenses/...
   official-kira/
-    v3.1.2/                         # pinned Git checkout
-    artifacts/dist-v3.1.2.zip
+    v3.4.2/                         # pinned Git checkout
+    artifacts/dist-v3.4.2.zip
 ```
 
 - Gradle declares Android Gradle Plugin `9.0.1`, Chaquopy `17.2.0`, Python `3.11` and `certifi==2026.10.23`.
-- KiraAI seed: `v3.1.2`, commit `89013745ba3281bdc248e704bbcb619417cf4f57`. The Git checkout must be at this commit. The frontend ZIP must be 2,232,346 bytes, SHA-256 `eba1639b7e7c7ca8089b8e3beb51be93c555cb42f19d6e51e40f9f9676affe09`.
+- KiraAI seed: `v3.4.2`, commit `06545ae5db496d808d5c67d1201e5cace6329455`. The Git checkout must be at this commit. The frontend ZIP must be 2,662,845 bytes, SHA-256 `9d57a3a6f5d0ec26112a6eab192a88b3c1419086af9ecec032bc92ab9b7ee806`.
 - Copy the three runtime manifests from `build-inputs/` into the external artifacts directory. Native `source` paths are relative to the external build-copy root; run packaging from that root. Other manifests record upstream URLs and checksums.
 - `prepare_assets.py` currently requires **both ARM64 and x86_64 inputs**, even for an ARM64-only APK.
 - Runtime source archives and Termux recipes are available as a Release attachment; this attachment does not include SDKs or prebuilt runtime payloads. See [third-party notices](THIRD_PARTY_NOTICES.md).
@@ -67,6 +67,10 @@ Provide `ORG_GRADLE_PROJECT_hostReleaseKeystore`, `ORG_GRADLE_PROJECT_hostReleas
 
 Outputs are under `android-kira-host/app/build/outputs/apk/` in the external copy. Before publishing to Release, check package ID, version, ABI, signature, size, SHA-256 and the APK/source relationship. Physical-device acceptance is a separate check.
 
-## Code 22 publication build / 本次打包
+## Code 23 publication build / 本次打包
 
-Code 22 was compiled using AAPT2, javac and D8 with the checksum-bound Chaquopy dependencies retained from the earlier build. Current host Java and Python modules were rebuilt, then aligned, signed and verified. Windows Gradle native-library initialization failed in this environment; a clean Gradle build remains pending. The Release build-records attachment includes the assembly/signing scripts and per-file source binding used for this package.
+Code 23 used AAPT2, javac and D8. The build recompiled the Java host and all 21 Python runtime modules, using previously prepared Chaquopy dependencies from a checksum-verified APK. The build records include the assembly script, dependency identifiers, source file hashes and signature verification. A clean Gradle build has not been verified.
+
+For the integration tests, set `KIRA_RUNTIME_BUILD` to the prepared `android-kira-host/build/runtime` directory and `KIRA_PIP_WHEEL` to the pinned pip wheel. Run `python3 -m unittest discover -s tests -v` from the host directory in the external build workspace.
+
+本次发布使用 AAPT2、javac 和 D8 重编宿主及 21 个 Python 模块，复用经摘要校验的 Chaquopy 依赖。完整构建记录在发布附件中。全新环境的 Gradle 构建尚未验证。

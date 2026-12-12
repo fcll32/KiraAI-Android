@@ -83,11 +83,14 @@ class HostRuntimeTests(unittest.TestCase):
         (code / 'requirements.txt').write_bytes(b'new official requirements\n')
         panel = self.home / 'kira-core/dist/index.html'
         panel.write_bytes(b'new official panel')
+        database = self.home / 'kira-core/memory.sqlite'
+        database.write_bytes(b'existing conversations')
         self.manifest['officialRepository']['version'] = 'v9.0.0'
         self.manifest['officialRepository']['seed_sha256'] = 'b' * 64
         self.assertEqual(self.install(), code)
         self.assertEqual((code / 'main.py').read_bytes(), b'new official supervisor')
         self.assertEqual(panel.read_bytes(), b'new official panel')
+        self.assertEqual(database.read_bytes(), b'existing conversations')
         self.assertEqual(runtime._requirements_digest(code),
                          hashlib.sha256(b'new official requirements\n').hexdigest())
 
@@ -143,12 +146,16 @@ class HostRuntimeTests(unittest.TestCase):
         self.assertFalse((self.home / 'escape.py').exists())
 
     def test_official_supervisor_owns_updates_and_restarts(self):
-        self.assertEqual(runtime._official_command(), ['/opt/KiraAI/venv/bin/python', '-u',
+        self.assertEqual(runtime._official_command(), ['/usr/bin/env', 'KIRA_LAUNCH_SOURCE=android',
+                         '/opt/KiraAI/venv/bin/python', '-u',
                          '/opt/KiraAI/main.py', '--data-dir', '/var/lib/kira'])
         argv = runtime._guest_argv('/apk/lib', self.root, self.home,
                                    runtime._official_command(), 'run')
         self.assertIn(str(self.home / 'kira-core') + ':/var/lib/kira', argv)
         self.assertIn('/opt/KiraAI', argv)
+        self.assertEqual(argv[argv.index('kira-bootstrap') + 1:], runtime._official_command())
+        helper = runtime._guest_argv('/apk/lib', self.root, self.home, ['/bin/true'], 'run')
+        self.assertNotIn('KIRA_LAUNCH_SOURCE=android', helper)
         self.assertNotIn('--_child', argv)
         self.assertNotIn('--disable-webui-auth', argv)
 
@@ -223,17 +230,15 @@ class ComponentIsolationTests(unittest.TestCase):
         runtime._active_cancel = None
         runtime._components.clear()
         runtime._components.update({name: {'state': 'ready', 'pid': index + 100, 'version': 'test'}
-                                    for index, name in enumerate(('kira', 'napcat'))})
+                                    for index, name in enumerate(('kira', 'snowluma'))})
         runtime._desired.clear()
-        runtime._desired.update(('kira', 'napcat'))
+        runtime._desired.update(('kira', 'snowluma'))
         runtime._revisions.clear()
-        runtime._revisions.update(kira=0, napcat=0)
+        runtime._revisions.update(kira=0, snowluma=0)
         runtime._component_processes.clear()
         runtime._component_busy.clear()
         runtime._unsafe_stop.clear()
-        runtime._installs.clear()
-        runtime._updates.clear()
-        runtime._backups.clear()
+        runtime._maintenance.clear()
 
     def tearDown(self):
         runtime._components.clear()
@@ -256,36 +261,36 @@ class ComponentIsolationTests(unittest.TestCase):
         runtime._component_processes[name] = record
         return record
 
-    def test_stopping_napcat_signals_only_its_owned_processes(self):
-        kira, napcat = self.record('kira'), self.record('napcat')
+    def test_stopping_snowluma_signals_only_its_owned_processes(self):
+        kira, snowluma = self.record('kira'), self.record('snowluma')
         with patch.object(runtime, '_terminate_owned') as terminate:
-            self.assertTrue(runtime.control('napcat', 'stop'))
-        terminate.assert_called_once_with(napcat['process'], self.home, 'napcat-ownership')
+            self.assertTrue(runtime.control('snowluma', 'stop'))
+        terminate.assert_called_once_with(snowluma['process'], self.home, 'snowluma-ownership')
         self.assertIs(runtime._component_processes['kira'], kira)
         self.assertEqual(runtime._components['kira']['state'], 'ready')
-        self.assertEqual(runtime._components['napcat']['state'], 'stopped')
+        self.assertEqual(runtime._components['snowluma']['state'], 'stopped')
         self.assertEqual(runtime._desired, {'kira'})
 
     def test_install_cancellation_keeps_other_component_running(self):
         kira = self.record('kira')
-        runtime._active_component = 'napcat'
+        runtime._active_component = 'snowluma'
         runtime._active_cancel = threading.Event()
         with patch.object(runtime, '_terminate_owned') as terminate:
-            runtime.control('napcat', 'stop')
+            runtime.control('snowluma', 'stop')
         self.assertTrue(runtime._active_cancel.is_set())
         self.assertFalse(runtime._cancel.is_set())
         terminate.assert_not_called()
         self.assertIs(runtime._component_processes['kira'], kira)
         self.assertEqual(json.loads((self.home / 'linux-runtime/status.json').read_text(encoding='utf-8'))['components']['kira']['state'], 'ready')
 
-    def test_unexpected_napcat_exit_retains_kira_and_error(self):
+    def test_unexpected_snowluma_exit_retains_kira_and_error(self):
         kira = self.record('kira')
-        napcat = self.record('napcat', returncode=7)
+        snowluma = self.record('snowluma', returncode=7)
         with patch.object(runtime, '_terminate_owned') as terminate:
             runtime._monitor_components(self.home)
-        terminate.assert_called_once_with(napcat['process'], self.home, 'napcat-ownership')
+        terminate.assert_called_once_with(snowluma['process'], self.home, 'snowluma-ownership')
         self.assertIs(runtime._component_processes['kira'], kira)
-        self.assertEqual(runtime._components['napcat']['state'], 'error')
+        self.assertEqual(runtime._components['snowluma']['state'], 'error')
         self.assertEqual(runtime._desired, {'kira'})
         current = json.loads((self.home / 'linux-runtime/status.json').read_text(encoding='utf-8'))
         self.assertEqual(current['state'], 'ready')
@@ -293,27 +298,27 @@ class ComponentIsolationTests(unittest.TestCase):
 
     def test_closed_manager_refuses_late_bridge_commands(self):
         runtime._manager_ready = False
-        self.assertFalse(runtime.control('napcat', 'restart'))
-        self.assertEqual(runtime._revisions['napcat'], 0)
+        self.assertFalse(runtime.control('snowluma', 'restart'))
+        self.assertEqual(runtime._revisions['snowluma'], 0)
 
     def test_unconfirmed_stop_keeps_ownership_and_blocks_restart(self):
-        record = self.record('napcat')
+        record = self.record('snowluma')
         with patch.object(runtime, '_terminate_owned', side_effect=RuntimeError('still running')):
-            self.assertFalse(runtime._stop_component('napcat'))
-        self.assertIs(runtime._component_processes['napcat'], record)
+            self.assertFalse(runtime._stop_component('snowluma'))
+        self.assertIs(runtime._component_processes['snowluma'], record)
         self.assertFalse(record['log'].close.called)
-        self.assertTrue(runtime._components['napcat']['unsafe_stop'])
-        self.assertFalse(runtime.control('napcat', 'start'))
+        self.assertTrue(runtime._components['snowluma']['unsafe_stop'])
+        self.assertFalse(runtime.control('snowluma', 'start'))
 
     def test_stop_after_worker_selection_prevents_installation(self):
-        runtime.control('napcat', 'stop')
-        with patch('napcat_runtime.ensure') as install:
-            runtime._start_component('napcat', '/native', self.home, self.home, {}, self.home,
+        runtime.control('snowluma', 'stop')
+        with patch('snowluma_runtime.ensure') as install:
+            runtime._start_component('snowluma', '/native', self.home, self.home, {}, lambda: self.home,
                                      node_prepared=True)
         install.assert_not_called()
 
     def test_command_cleanup_failure_keeps_unregistered_process_and_blocks_spawn(self):
-        runtime._active_component = 'napcat'
+        runtime._active_component = 'snowluma'
         process, log = Mock(), io.BytesIO()
         process.pid, process.returncode = 123, 0
         process.poll.return_value = 0
@@ -325,8 +330,8 @@ class ComponentIsolationTests(unittest.TestCase):
             with self.assertRaises(runtime.ProcessCleanupError):
                 runtime._command('/native', self.home, self.home, {}, ['/true'], log)
         self.assertIs(runtime._process, process)
-        self.assertIs(runtime._component_processes['napcat']['process'], process)
-        self.assertTrue(runtime._components['napcat']['unsafe_stop'])
+        self.assertIs(runtime._component_processes['snowluma']['process'], process)
+        self.assertTrue(runtime._components['snowluma']['unsafe_stop'])
         with patch.object(runtime.subprocess, 'Popen') as popen:
             with self.assertRaises(runtime.ProcessCleanupError):
                 runtime._spawn('/native', self.home, self.home, {}, ['/true'], log)
@@ -362,6 +367,7 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
         (self.home / 'linux-runtime').mkdir()
         self.processes, self.logs, self.threads, self.thread_errors = [], [], [], []
         self.argv_requests, self.markers = [], {}
+        self.extra_environments = {}
         self.cancel_hook = None
         self.aborted = threading.Event()
         runtime._home = self.home
@@ -371,15 +377,14 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
         runtime._manager_ready = True
         runtime._components.clear()
         runtime._components.update({name: {'state': 'stopped', 'pid': None, 'version': 'fixture'}
-                                    for name in ('kira', 'napcat')})
+                                    for name in ('kira', 'snowluma')})
         runtime._desired.clear()
         runtime._revisions.clear()
-        runtime._revisions.update(kira=0, napcat=0)
+        runtime._revisions.update(kira=0, snowluma=0)
         runtime._component_processes.clear()
         runtime._component_busy.clear()
         runtime._unsafe_stop.clear()
-        runtime._updates.clear()
-        runtime._backups.clear()
+        runtime._maintenance.clear()
         self.adapters = ExitStack()
         self.adapters.enter_context(patch.object(runtime, '_guest_argv', side_effect=self.guest_argv))
         self.adapters.enter_context(patch.object(runtime, '_bootstrap'))
@@ -409,9 +414,7 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
         runtime._component_busy.clear()
         runtime._unsafe_stop.clear()
         runtime._desired.clear()
-        runtime._installs.clear()
-        runtime._updates.clear()
-        runtime._backups.clear()
+        runtime._maintenance.clear()
         runtime._process = runtime._run_id = None
         runtime._manager_ready = False
         runtime._active_component = runtime._active_cancel = None
@@ -436,10 +439,11 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
                 'Path(sys.argv[1]).write_text(str(os.getpid()),encoding="ascii"); time.sleep(120)',
                 str(marker)]
 
-    def guest_argv(self, native_dir, root, home, command, run_id):
+    def guest_argv(self, native_dir, root, home, command, run_id, extra_environment=None):
         marker = self.home / ('child-' + run_id + '.ready')
         self.markers[run_id] = marker
         self.argv_requests.append((tuple(command), run_id))
+        self.extra_environments[run_id] = extra_environment
         hook, self.cancel_hook = self.cancel_hook, None
         if hook is not None:
             hook['marker'] = marker
@@ -451,7 +455,7 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
 
     def start(self, name, action='start'):
         self.assertTrue(runtime.control(name, action))
-        runtime._start_component(name, '/native', self.root, self.home, os.environ.copy(), self.root,
+        runtime._start_component(name, '/native', self.root, self.home, os.environ.copy(), lambda: self.root,
                                  node_prepared=False)
         record = runtime._component_processes.get(name)
         if record is not None:
@@ -518,7 +522,7 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
         self.assertTrue(runtime._components['kira']['unsafe_stop'])
         self.assertIn('kira', runtime._unsafe_stop)
         self.assertFalse(runtime.control('kira', 'start'))
-        runtime._start_component('kira', '/native', self.root, self.home, os.environ.copy(), self.root,
+        runtime._start_component('kira', '/native', self.root, self.home, os.environ.copy(), lambda: self.root,
                                  node_prepared=False)
         with self.assertRaises(runtime.ProcessCleanupError):
             runtime._spawn('/native', self.root, self.home, os.environ.copy(), ['/fixture'], record['log'])
@@ -582,8 +586,22 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
         self.assertIsNone(runtime._process)
         self.assertEqual(len(self.argv_requests), 2)
 
-    def test_cancelling_napcat_install_preserves_live_kira_process_and_state(self):
-        (self.home / 'linux-runtime/components.json').write_text('["kira","napcat"]', encoding='utf-8')
+    def test_only_the_kira_process_gets_allocator_defaults(self):
+        (self.home / 'linux-runtime/components.json').write_text('["kira","snowluma"]', encoding='utf-8')
+        kira = self.start('kira')
+        self.assertIsNotNone(kira)
+        self.assertEqual(self.extra_environments[kira['run_id']], runtime.KIRA_ALLOCATOR_ENVIRONMENT)
+        runtime._components['snowluma']['installed'] = True
+        metadata = {'installed': True, 'version': 'fixture', 'qq_version': 'fixture'}
+        with patch('snowluma_runtime.metadata', return_value=metadata):
+            snowluma = self.start('snowluma')
+        self.assertIsNotNone(snowluma)
+        self.assertIsNone(self.extra_environments[snowluma['run_id']])
+        self.assertEqual(runtime._component_snapshot()['snowluma']['backend'], 'snowluma')
+        self.assertEqual(runtime._component_snapshot()['snowluma']['screen_port'], 6100)
+
+    def test_cancelling_snowluma_install_preserves_live_kira_process_and_state(self):
+        (self.home / 'linux-runtime/components.json').write_text('["kira","snowluma"]', encoding='utf-8')
         kira = self.start('kira')
         self.assertIsNotNone(kira)
         self.wait_for(self.markers[kira['run_id']].is_file)
@@ -591,24 +609,94 @@ class ComponentOwnershipHandoffTests(unittest.TestCase):
         runtime._component_state('kira', 'ready', 'Fixture Kira is running')
         before = runtime._component_snapshot()['kira']
 
-        def install(root, home, command, log, cancel, publish, updating=False):
-            command(['/fixture-napcat-install'], log, timeout=20)
+        def install(root, home, command, log, cancel, publish, updating=False, disabled=None):
+            command(['/fixture-snowluma-install'], log, timeout=20)
             self.fail('Cancelled installer returned successfully')
 
-        with patch('napcat_runtime.ensure', side_effect=install), \
+        with patch('snowluma_runtime.ensure', side_effect=install), \
                 patch.object(runtime, '_terminate_owned', wraps=runtime._terminate_owned) as terminate:
-            installer, run_id = self.cancel_before_registration('napcat', 'install')
+            installer, run_id = self.cancel_before_registration('snowluma', 'install')
         terminate.assert_called_once_with(installer, self.home, run_id)
         self.assertIsNotNone(installer.poll())
         self.assertIs(runtime._component_processes['kira'], kira)
         self.assertIsNone(kira['process'].poll())
         self.assertFalse(kira['log'].closed)
         self.assertEqual(runtime._component_snapshot()['kira'], before)
-        self.assertEqual(runtime._components['napcat']['state'], 'stopped')
+        self.assertEqual(runtime._components['snowluma']['state'], 'stopped')
         self.assertEqual(runtime._desired, {'kira'})
         self.assertIsNone(runtime._process)
         self.assertFalse(runtime._unsafe_stop)
 
+
+
+class SnowLumaPanelNoticeTests(unittest.TestCase):
+    def test_panel_readiness_still_requires_separate_qq_login_and_onebot_setup(self):
+        detail = runtime._ready_detail('snowluma')
+        self.assertIn('登录', detail)
+        self.assertIn('配置 OneBot', detail)
+        self.assertEqual(runtime._ready_detail('kira'), '官方面板已就绪')
+
+
+class GuestDnsRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name) / 'rootfs'
+        (self.root / 'etc').mkdir(parents=True)
+        saved = (runtime._dns_root, runtime._service_owner)
+        self.addCleanup(lambda: setattr(runtime, '_dns_root', saved[0]))
+        self.addCleanup(lambda: setattr(runtime, '_service_owner', saved[1]))
+        self.addCleanup(self.temporary.cleanup)
+        runtime._service_owner = 'owner-1'
+
+    def resolv(self):
+        return (self.root / 'etc/resolv.conf').read_text(encoding='utf-8')
+
+    def test_not_ready_until_the_run_wrote_its_first_resolv_conf(self):
+        runtime._dns_root = None
+        self.assertEqual(runtime.refresh_dns('["223.5.5.5"]', 'owner-1'), 'not_ready')
+        self.assertFalse((self.root / 'etc/resolv.conf').exists())
+
+    def test_network_change_replaces_resolv_conf_and_skips_unchanged_lists(self):
+        runtime._write_resolv_conf(self.root, ['192.168.1.1'])
+        runtime._dns_root = self.root
+        inode = (self.root / 'etc/resolv.conf').stat().st_ino
+        servers = json.dumps(['2408:8000::8', '211.136.17.107'])
+        self.assertEqual(runtime.refresh_dns(servers, 'owner-1'), 'updated')
+        self.assertEqual(self.resolv(), 'nameserver 2408:8000::8\nnameserver 211.136.17.107\n'
+                                        'options timeout:3 attempts:2\n')
+        # A new file replaces the old one, so a reader never sees it empty or half written.
+        self.assertNotEqual((self.root / 'etc/resolv.conf').stat().st_ino, inode)
+        mtime = (self.root / 'etc/resolv.conf').stat().st_mtime_ns
+        self.assertEqual(runtime.refresh_dns(servers, 'owner-1'), 'unchanged')
+        self.assertEqual((self.root / 'etc/resolv.conf').stat().st_mtime_ns, mtime)
+        self.assertEqual([path.name for path in (self.root / 'etc').iterdir()], ['resolv.conf'])
+
+    def test_other_owners_empty_or_invalid_lists_never_touch_the_guest(self):
+        runtime._write_resolv_conf(self.root, ['192.168.1.1'])
+        runtime._dns_root = self.root
+        before = self.resolv()
+        for payload, owner in (('["223.5.5.5"]', 'previous-run'), ('[]', 'owner-1'), ('["dns.example", 5]', 'owner-1')):
+            with self.subTest(payload=payload, owner=owner):
+                self.assertEqual(runtime.refresh_dns(payload, owner), 'ignored')
+        self.assertEqual(self.resolv(), before)
+        with self.assertRaises(ValueError):
+            runtime.refresh_dns('{"servers": []}', 'owner-1')
+
+    def test_only_the_three_nameservers_glibc_reads_are_written(self):
+        runtime._dns_root = self.root
+        runtime.refresh_dns(json.dumps(['10.0.0.%d' % n for n in range(1, 6)]), 'owner-1')
+        self.assertEqual(self.resolv().count('nameserver'), 3)
+        self.assertEqual(runtime._dns_addresses(['10.0.0.1', '10.0.0.1', 'x', '10.0.0.2']), ['10.0.0.1', '10.0.0.2'])
+
+
+class KilledExitHintTests(unittest.TestCase):
+    def test_only_sigkill_exits_point_at_android_limits(self):
+        for code in (-9, 137):
+            with self.subTest(code=code):
+                self.assertIn('子进程限制', runtime._killed_hint(code))
+        for code in (0, 1, 42, -15, 143):
+            with self.subTest(code=code):
+                self.assertEqual(runtime._killed_hint(code), '')
 
 if __name__ == '__main__':
     unittest.main()

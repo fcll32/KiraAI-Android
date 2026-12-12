@@ -28,11 +28,11 @@ class ComponentGenerationTests(unittest.TestCase):
         (self.home / 'linux-runtime').mkdir()
         self.runtime._home = self.home
         self.runtime._manager_ready = True
-        self.runtime._revisions.update(kira=0, napcat=0)
-        self.runtime._desired.update(('kira', 'napcat'))
+        self.runtime._revisions.update(kira=0, snowluma=0)
+        self.runtime._desired.update(('kira', 'snowluma'))
         self.runtime._components.update({name: {'state': 'ready', 'pid': 100 + index,
             'version': 'fixture', 'error': None, 'run_id': name + '-fixture'}
-            for index, name in enumerate(('kira', 'napcat'))})
+            for index, name in enumerate(('kira', 'snowluma'))})
         self.logs = []
         self.addCleanup(self.close_logs)
 
@@ -87,7 +87,7 @@ class ComponentGenerationTests(unittest.TestCase):
             try:
                 self.assertTrue(stop_reached.wait(3))
                 self.assertTrue(runtime.control('kira', 'restart'))
-                runtime._start_component('kira', '/fixture/native', self.root, self.home, {}, self.root,
+                runtime._start_component('kira', '/fixture/native', self.root, self.home, {}, lambda: self.root,
                                          node_prepared=False)
                 replacement = runtime._component_processes['kira']
                 before = copy.deepcopy(runtime._components['kira'])
@@ -104,6 +104,54 @@ class ComponentGenerationTests(unittest.TestCase):
             finally:
                 replacement_published.set()
                 thread.join(3)
+
+    def test_global_stop_during_command_cleanup_terminates_once(self):
+        runtime = self.runtime
+        process = self.record(returncode=0)['process']
+        runtime._process, runtime._run_id = process, 'install-run'
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+
+        def terminate(*args):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(3):
+                    raise TimeoutError('cleanup did not resume')
+
+        def install():
+            try:
+                runtime._command('/native', self.root, self.home, {}, ['/true'], None)
+            except Exception as error:
+                errors.append(error)
+
+        with patch.object(runtime, '_spawn', return_value=(process, runtime._run_id)), \
+                patch.object(runtime, '_terminate_owned', side_effect=terminate) as cleanup:
+            worker = threading.Thread(target=install)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(runtime.stop())
+            finally:
+                release.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(errors)
+            cleanup.assert_called_once_with(process, self.home, 'install-run')
+            self.assertIsNone(runtime._process)
+
+    def test_cancelled_command_exit_is_not_an_install_failure(self):
+        runtime = self.runtime
+        process = self.record(returncode=-15)['process']
+        runtime._active_cancel = threading.Event()
+        def exit_after_stop():
+            runtime._active_cancel.set()
+            return process.returncode
+        process.poll.side_effect = exit_after_stop
+        with patch.object(runtime, '_spawn', return_value=(process, 'cancel-run')), \
+                patch.object(runtime, '_terminate_owned') as cleanup:
+            with self.assertRaises(runtime.InstallationCancelled):
+                runtime._command('/native', self.root, self.home, {}, ['/true'], None)
+            cleanup.assert_called_once_with(process, self.home, 'cancel-run')
 
     def test_stale_exit_monitor_cannot_stop_control_replacement(self):
         self.stale_monitor_interleaving()
@@ -164,7 +212,7 @@ class ComponentGenerationTests(unittest.TestCase):
                 self.assertTrue(claimed.wait(3))
                 self.assertIn('kira', runtime._component_busy)
                 self.assertTrue(runtime.control('kira', 'restart'))
-                runtime._start_component('kira', '/fixture/native', self.root, self.home, {}, self.root,
+                runtime._start_component('kira', '/fixture/native', self.root, self.home, {}, lambda: self.root,
                                          node_prepared=False)
                 spawn.assert_not_called()
             finally:
@@ -192,6 +240,33 @@ class ComponentGenerationTests(unittest.TestCase):
 
     def test_old_cleanup_completion_cannot_publish_over_replaced_record(self):
         self.replaced_during_cleanup(fail=False)
+
+    def test_failed_log_close_does_not_interrupt_exit_handling(self):
+        runtime = self.runtime
+        kira = self.record()
+        kira['log'] = Mock()
+        kira['log'].close.side_effect = OSError('flush failed')
+        runtime._component_processes.update(kira=kira, snowluma=self.record(202, 'peer'))
+        with patch.object(runtime, '_terminate_owned') as terminate:
+            runtime._monitor_components(self.home)
+        self.assertEqual(terminate.call_count, 2)
+        self.assertFalse(runtime._component_processes)
+        self.assertEqual({s['state'] for s in runtime._components.values()}, {'error'})
+
+    def test_exit_status_retries_after_both_components_are_gone(self):
+        runtime = self.runtime
+        runtime._component_processes.update(kira=self.record(), snowluma=self.record(202, 'peer'))
+        with patch.object(runtime, '_terminate_owned') as terminate:
+            with patch.object(runtime, '_atomic_json', side_effect=OSError('storage busy')) as write:
+                pending = runtime._monitor_components(self.home)
+            self.assertEqual(terminate.call_count, 2)
+            write.assert_called_once()
+            self.assertFalse(runtime._component_processes)
+            self.assertTrue(pending)
+            self.assertFalse(runtime._monitor_components(self.home, publish_pending=pending))
+            self.assertEqual(terminate.call_count, 2)
+        status = json.loads((self.home / 'linux-runtime/status.json').read_text())
+        self.assertEqual({s['state'] for s in status['components'].values()}, {'error'})
 
     def test_monitor_cleanup_failure_publishes_the_retained_unsafe_owner(self):
         runtime = self.runtime

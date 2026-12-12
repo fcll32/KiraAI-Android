@@ -19,8 +19,7 @@ def download_urls(url):
         return ('https://npmmirror.com/mirrors/node/' + node[1] + '/' + node[2], url)
     allowed = (
         r'https://raw\.githubusercontent\.com/debuerreotype/docker-debian-artifacts/[0-9a-f]{40}/bookworm/slim/oci/blobs/rootfs\.tar\.gz',
-        r'https://raw\.githubusercontent\.com/xiwangly2/NapCat-Installer/[0-9a-f]{40}/script/install\.sh',
-        r'https://github\.com/xxynet/NapCatQQ/releases/download/v\d+\.\d+\.\d+/NapCat\.Shell\.zip',
+        r'https://github\.com/xxynet/SnowLuma/releases/download/(v\d+\.\d+\.\d+)/SnowLuma-\1-linux-(?:arm64|x64)-lite\.tar\.gz',
     )
     if any(re.fullmatch(pattern, url) for pattern in allowed):
         return ('https://gh-proxy.com/' + url, url)

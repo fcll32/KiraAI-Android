@@ -29,8 +29,8 @@ import java.util.WeakHashMap;
 
 /** Opaque, purpose-built surfaces. Business listeners retain native AlertDialog semantics. */
 final class ShellDialogs {
-    enum Card { STANDARD, ARCHIVE, NAPCAT_UPDATE, APK_UPDATE, ENVIRONMENT_LOG, NAPCAT_LOG, EDITOR, BATTERY, ABOUT,
-        KIRA_TOKEN, NAPCAT_TOKEN, DEVICE, REMOTE }
+    enum Card { STANDARD, ARCHIVE, SNOWLUMA_UPDATE, APK_UPDATE, ENVIRONMENT_LOG, SNOWLUMA_LOG, EDITOR, BATTERY, ABOUT,
+        KIRA_TOKEN, SNOWLUMA_TOKEN, QQ_SCREEN, DEVICE, REMOTE }
     private static final WeakHashMap<Activity, ArrayList<MotionDialog>> OPEN = new WeakHashMap<>();
     private static final float DIM = .24f, BACKGROUND_SCALE = .96f;
     static AlertDialog.Builder builder(Context context) { return builder(context, Card.STANDARD); }
@@ -114,33 +114,34 @@ final class ShellDialogs {
             setCustomTitle(heading);
         }
         boolean side() { return card == Card.EDITOR; }
-        boolean log() { return card == Card.ENVIRONMENT_LOG || card == Card.NAPCAT_LOG; }
+        boolean log() { return card == Card.ENVIRONMENT_LOG || card == Card.SNOWLUMA_LOG; }
         boolean sheet() {
-            return card == Card.STANDARD || card == Card.ARCHIVE || card == Card.KIRA_TOKEN || card == Card.NAPCAT_TOKEN
+            return card == Card.STANDARD || card == Card.ARCHIVE || card == Card.KIRA_TOKEN || card == Card.SNOWLUMA_TOKEN
                 || card == Card.DEVICE || card == Card.REMOTE;
         }
-        boolean dark() { return card == Card.NAPCAT_LOG; }
+        boolean dark() { return card == Card.SNOWLUMA_LOG; }
         int accent() {
-            return card == Card.NAPCAT_UPDATE || card == Card.BATTERY || card == Card.NAPCAT_TOKEN || card == Card.REMOTE
-                ? ShellTheme.TEAL : ShellTheme.ACCENT;
+            return card == Card.SNOWLUMA_UPDATE || card == Card.BATTERY || card == Card.SNOWLUMA_TOKEN || card == Card.REMOTE
+                ? ShellTheme.SKY_INK : ShellTheme.ACCENT;
         }
+        // 弹窗一律纯白；只有 SnowLuma 终端日志保留深色底，和终端输出一致。
         int surfaceStart() {
             switch (card) {
-                case NAPCAT_UPDATE: return 0xFFFFFCFF;
-                case BATTERY: return 0xFFFFFCFE;
-                case APK_UPDATE: case ABOUT: return 0xFFFFFCFF;
-                case NAPCAT_LOG: return ShellTheme.NIGHT;
+                case SNOWLUMA_UPDATE: return 0xFFFCFCFF;
+                case BATTERY: return 0xFFFEFEFF;
+                case APK_UPDATE: case ABOUT: return 0xFFFCFCFF;
+                case SNOWLUMA_LOG: return ShellTheme.NIGHT;
                 default: return ShellTheme.SURFACE;
             }
         }
         int surfaceEnd() {
             switch (card) {
-                case ARCHIVE: return 0xFFF7E8F1;
-                case NAPCAT_UPDATE: return 0xFFF0E8F7;
-                case BATTERY: return 0xFFF5EAF7;
-                case APK_UPDATE: case ABOUT: return 0xFFF3EAF6;
-                case NAPCAT_LOG: return ShellTheme.NIGHT;
-                case EDITOR: return 0xFFF8EFF6;
+                case ARCHIVE: return 0xFFE9EFFF;
+                case SNOWLUMA_UPDATE: return 0xFFE5F3FF;
+                case BATTERY: return 0xFFEAF1FF;
+                case APK_UPDATE: case ABOUT: return 0xFFECEAFF;
+                case SNOWLUMA_LOG: return ShellTheme.NIGHT;
+                case EDITOR: return 0xFFF1EFFF;
                 default: return ShellTheme.PEARL_END;
             }
         }
@@ -154,13 +155,14 @@ final class ShellDialogs {
             decor = window.getDecorView();
             decor.setAlpha(0);
             window.setWindowAnimations(0);
+            if (card == Card.QQ_SCREEN) window.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            GradientDrawable surface = ShellTheme.gradient(owner,surfaceStart(),surfaceEnd(),0,dark() ? 0xFF6C506F : ShellTheme.LINE);
+            GradientDrawable surface = ShellTheme.gradient(owner,surfaceStart(),surfaceEnd(),0,dark() ? 0xFF535C80 : ShellTheme.LINE);
             int r = dp(owner, 28);
             surface.setCornerRadii(corners(this,r));
             window.setBackgroundDrawable(surface);
             decor.setPadding(0,0,0,0); decor.setElevation(dp(owner,18)); decor.setClipToOutline(true);
-            decor.setOutlineAmbientShadowColor(0x405D3E5F); decor.setOutlineSpotShadowColor(0x405D3E5F);
+            decor.setOutlineAmbientShadowColor(0x4046496E); decor.setOutlineSpotShadowColor(0x4046496E);
             WindowManager.LayoutParams attrs = window.getAttributes();
             attrs.dimAmount = DIM; attrs.gravity = gravity(); attrs.x = 0;
             attrs.y = card == Card.APK_UPDATE || card == Card.BATTERY || sheet() ? dp(owner,16) : 0;
@@ -171,9 +173,9 @@ final class ShellDialogs {
                 android.graphics.Rect frame = new android.graphics.Rect(); decor.getWindowVisibleDisplayFrame(frame);
                 int width = frame.width() > 0 ? frame.width() : owner.getResources().getDisplayMetrics().widthPixels;
                 int height = frame.height() > 0 ? frame.height() : owner.getResources().getDisplayMetrics().heightPixels;
-                int targetWidth = Math.min(width - dp(owner,32),dp(owner,side() || log() ? 640 : 480));
-                window.setLayout(targetWidth,side() ? height - dp(owner,32) : card == Card.ENVIRONMENT_LOG ? (int)(height * .60f)
-                    : card == Card.NAPCAT_LOG ? (int)(height * .82f) : ViewGroup.LayoutParams.WRAP_CONTENT);
+                int targetWidth = Math.min(width - dp(owner,32),dp(owner,side() || log() || card == Card.QQ_SCREEN ? 640 : 480));
+                window.setLayout(targetWidth,side() || card == Card.QQ_SCREEN ? height - dp(owner,32) : card == Card.ENVIRONMENT_LOG ? (int)(height * .60f)
+                    : card == Card.SNOWLUMA_LOG ? (int)(height * .82f) : ViewGroup.LayoutParams.WRAP_CONTENT);
                 arrangeActions(this);
                 TextView message = findViewById(android.R.id.message);
                 if (message != null) { message.setTextSize(14); message.setLineSpacing(dp(owner,5),1); message.setTextColor(ShellTheme.INK); }
@@ -205,7 +207,7 @@ final class ShellDialogs {
             android.widget.FrameLayout handle = new android.widget.FrameLayout(context);
             handle.setContentDescription("下拉关闭面板");
             handle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-            View grip = new View(context); grip.setBackground(ShellTheme.surface(context,0xFFD3B4CB,3,Color.TRANSPARENT));
+            View grip = new View(context); grip.setBackground(ShellTheme.surface(context,0xFFB6BDDF,3,Color.TRANSPARENT));
             grip.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             handle.addView(grip,new android.widget.FrameLayout.LayoutParams(dp(context,32),dp(context,4),Gravity.CENTER));
             heading.addView(handle,new LinearLayout.LayoutParams(-1,dp(context,44)));
@@ -215,43 +217,46 @@ final class ShellDialogs {
         String caption;
         switch (dialog.card) {
             case ARCHIVE: caption = "本地档案"; break;
-            case NAPCAT_UPDATE: caption = "组件维护"; break;
+            case SNOWLUMA_UPDATE: caption = "组件维护"; break;
             case APK_UPDATE: caption = "应用版本"; break;
             case ENVIRONMENT_LOG: caption = "运行记录  /  INSTALL"; break;
-            case NAPCAT_LOG: caption = ">_  NAPCAT CONSOLE"; break;
+            case SNOWLUMA_LOG: caption = ">_  SNOWLUMA CONSOLE"; break;
             case EDITOR: caption = "工作区设置  /  CONFIG"; break;
             case BATTERY: caption = "后台运行保障"; break;
             case ABOUT: caption = "关于 KiraAI"; break;
             case KIRA_TOKEN: caption = "KiraAI"; break;
-            case NAPCAT_TOKEN: caption = "NapCat"; break;
+            case QQ_SCREEN: case SNOWLUMA_TOKEN: caption = "SnowLuma"; break;
             case DEVICE: caption = "手机与运行环境"; break;
             case REMOTE: caption = "远程连接"; break;
             default: caption = "KiraAI";
         }
-        TextView label = ShellCards.text(context,caption,10,dialog.dark() ? 0xFFDBC7E4 : dialog.accent());
+        TextView label = ShellCards.text(context,caption,10,dialog.dark() ? 0xFFD1DBFF : dialog.accent());
         label.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         label.setLetterSpacing(.08f);
-        View emblem = ShellIcons.view(context,dialogIcon(dialog.card));
-        emblem.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        top.addView(emblem,new LinearLayout.LayoutParams(dp(context,40),dp(context,40)));
+        int icon = dialogIcon(dialog.card);
+        if (icon >= 0) {
+            View emblem = ShellIcons.view(context,icon);
+            emblem.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            top.addView(emblem,new LinearLayout.LayoutParams(dp(context,40),dp(context,40)));
+        }
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0,-2,1);
-        labelParams.leftMargin = dp(context,8);
+        labelParams.leftMargin = icon >= 0 ? dp(context,8) : 0;
         top.addView(label,labelParams);
         if (dialog.canCancel) {
             View close = ShellIcons.view(context,ShellIcons.CLOSE);
             close.setContentDescription("关闭"+title); close.setFocusable(true);
             close.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-            close.setBackground(new android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x229D5F86),
-                ShellTheme.surface(context,dialog.dark() ? 0xFFE5D3E8 : ShellTheme.SOFT,22,Color.TRANSPARENT),null));
+            close.setBackground(new android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x226966B8),
+                ShellTheme.surface(context,dialog.dark() ? 0xFFD8E2FF : ShellTheme.SOFT,22,Color.TRANSPARENT),null));
             close.setOnClickListener(view -> dialog.cancel()); pressFeedback(close);
             top.addView(close,new LinearLayout.LayoutParams(dp(context,44),dp(context,44)));
         }
         heading.addView(top,new LinearLayout.LayoutParams(-1,-2));
-        TextView name = ShellCards.text(context,title,dialog.log() ? 20 : 22,dialog.dark() ? 0xFFFFF5FC : ShellTheme.INK);
+        TextView name = ShellCards.text(context,title,dialog.log() ? 20 : 22,dialog.dark() ? 0xFFF5F7FF : ShellTheme.INK);
         name.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); name.setAccessibilityHeading(true);
         heading.addView(name,new LinearLayout.LayoutParams(-1,-2));
         if (dialog.log() || dialog.side() || dialog.card == Card.APK_UPDATE) {
-            View rule = new View(context); rule.setBackgroundColor(dialog.dark() ? 0xFF6A506F : ShellTheme.LINE);
+            View rule = new View(context); rule.setBackgroundColor(dialog.dark() ? 0xFF525879 : ShellTheme.LINE);
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1,dp(context,1)); p.topMargin = dp(context,16); heading.addView(rule,p);
         }
         return heading;
@@ -260,16 +265,16 @@ final class ShellDialogs {
     private static int dialogIcon(Card card) {
         switch (card) {
             case ARCHIVE: return ShellIcons.BACKUP;
-            case NAPCAT_UPDATE: return ShellIcons.BRIDGE;
+            case SNOWLUMA_UPDATE: return ShellIcons.BRIDGE;
             case APK_UPDATE: return ShellIcons.PACKAGE;
             case BATTERY: return ShellIcons.BATTERY;
-            // 每类弹窗用自己的图标；KiraAI 与 NapCat 相关的一律用官方原图。
+            // 每类弹窗用自己的图标；桥接工具统一用 SnowLuma 雪花。
             case ABOUT: case KIRA_TOKEN: return ShellIcons.CORE;
-            case NAPCAT_TOKEN: return ShellIcons.BRIDGE;
+            case QQ_SCREEN: case SNOWLUMA_TOKEN: return ShellIcons.BRIDGE;
             case DEVICE: return ShellIcons.DEVICE;
             case REMOTE: return ShellIcons.CONNECT;
             case ENVIRONMENT_LOG: return ShellIcons.LOG;
-            case NAPCAT_LOG: return ShellIcons.TERMINAL;
+            case SNOWLUMA_LOG: return ShellIcons.TERMINAL;
             case EDITOR: return ShellIcons.SETTINGS;
             default: return ShellIcons.ENVIRONMENT;
         }
@@ -334,11 +339,11 @@ final class ShellDialogs {
             case ARCHIVE: view.setTranslationY(dp(dialog.owner,24)); view.setScaleX(.98f); view.setScaleY(.98f); view.setAlpha(0); break;
             case EDITOR: view.setTranslationX(view.getWidth()); break;
             case ENVIRONMENT_LOG: view.setTranslationY(dp(dialog.owner,64)); view.setAlpha(0); break;
-            case NAPCAT_LOG: view.setTranslationX(dp(dialog.owner,48)); view.setAlpha(0); break;
+            case SNOWLUMA_LOG: view.setTranslationX(dp(dialog.owner,48)); view.setAlpha(0); break;
             case APK_UPDATE: view.setTranslationY(-dp(dialog.owner,24)); view.setAlpha(0); break;
             case ABOUT: view.setScaleX(.97f); view.setScaleY(.97f); view.setAlpha(0); break;
             case BATTERY: view.setTranslationY(dp(dialog.owner,48)); view.setScaleX(.96f); view.setScaleY(.96f); view.setAlpha(0); break;
-            case NAPCAT_UPDATE: view.setTranslationY(dp(dialog.owner,24)); view.setScaleX(.97f); view.setScaleY(.97f); view.setAlpha(0); break;
+            case SNOWLUMA_UPDATE: view.setTranslationY(dp(dialog.owner,24)); view.setScaleX(.97f); view.setScaleY(.97f); view.setAlpha(0); break;
             default: view.setTranslationY(view.getHeight());
         }
         if (dialog.sheet() || dialog.side()) view.setAlpha(1);
@@ -356,11 +361,11 @@ final class ShellDialogs {
             case ARCHIVE: y = dp(dialog.owner,24); scale = .98f; break;
             case EDITOR: x = view.getWidth(); break;
             case ENVIRONMENT_LOG: y = dp(dialog.owner,64); break;
-            case NAPCAT_LOG: x = dp(dialog.owner,48); break;
+            case SNOWLUMA_LOG: x = dp(dialog.owner,48); break;
             case APK_UPDATE: y = -dp(dialog.owner,24); break;
             case ABOUT: scale = .97f; break;
             case BATTERY: y = dp(dialog.owner,48); scale = .96f; break;
-            case NAPCAT_UPDATE: y = dp(dialog.owner,24); scale = .97f; break;
+            case SNOWLUMA_UPDATE: y = dp(dialog.owner,24); scale = .97f; break;
             default: y = Math.max(view.getHeight(),view.getTranslationY()+dp(dialog.owner,40));
         }
         if (dialog.activity != null) {
@@ -462,11 +467,19 @@ final class ShellDialogs {
     static void tintButton(Button button,int accent,boolean primary) { if (button!=null) ShellTheme.button(button,accent,primary); }
     static void pressFeedback(View view) {
         view.setOnTouchListener((target,event)->{
-            if (!target.isEnabled() || !ValueAnimator.areAnimatorsEnabled()) return false;
-            int action=event.getActionMasked();
-            if (action==MotionEvent.ACTION_DOWN || action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL) {
-                target.animate().cancel(); boolean down=action==MotionEvent.ACTION_DOWN;
-                target.animate().scaleX(down ? .98f : 1).scaleY(down ? .98f : 1).setStartDelay(0).setDuration(down ? 60 : 150).setInterpolator(ShellTheme.BOTH).start();
+            int action = event.getActionMasked();
+            boolean down = action == MotionEvent.ACTION_DOWN;
+            if (down || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                // 按下时轻压，松手或滚动取消时从当前形状回弹。
+                target.animate().cancel();
+                if (!target.isEnabled() || !ValueAnimator.areAnimatorsEnabled()) {
+                    target.setScaleX(1);
+                    target.setScaleY(1);
+                    return false;
+                }
+                target.animate().scaleX(down ? .98f : 1).scaleY(down ? .98f : 1)
+                    .setStartDelay(0).setDuration(down ? 60 : 150)
+                    .setInterpolator(ShellTheme.BOTH).start();
             }
             return false;
         });

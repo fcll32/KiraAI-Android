@@ -4,6 +4,7 @@ The APK seeds source once. Official Kira owns subsequent source updates and its
 supervisor owns child restarts. User data stays in the existing kira-core path.
 """
 from concurrent.futures import Future
+from contextlib import nullcontext, suppress
 import hashlib
 import ipaddress
 import json
@@ -20,11 +21,17 @@ import threading
 import time
 import uuid
 import zipfile
+from runtime_records import write_json
+import component_policy as policy
+from component_policy import (component_list as _component_list, component_summary as _component_summary,
+                              initial_maintenance as _initial_maintenance)
 from initial_tokens import remember_initial_token
 
 from linux_installer import Artifact, InstallationCancelled, checkpoint, digest, download, unpack_rootfs
 from dependency_progress import DependencyProgress, ProgressLogTail
-from runtime_environment import load_environment
+from runtime_environment import EnvironmentConfigurationError, load_environment
+import guest_packages
+from program_data import link_program_data
 from migration_preflight import report as migration_report
 from runtime_paths import (BASE_BINDING, HOST_STATE, KIRA_DATA, KIRA_PROGRAM, KIRA_REQUIREMENTS, KIRA_VENV,
                            PREFLIGHT_REPORT, ROOT_MARKER, BaseSelectionError, RuntimePaths, binding_value,
@@ -34,12 +41,13 @@ from domestic_sources import APT_SOURCES, PIP_INDEX_URL, NPM_REGISTRY
 from kira_backups import finalize_backup, recover_restore, restore_backup
 from panel_health import HealthTracker, PROBE_INTERVAL_MS, boot_elapsed_ms, deadline_after, probe, request
 from storage_space import (
-    Allocation, REPORT as SPACE_REPORT, SpaceUnavailable, download_bytes,
+    Allocation, REPORT as SPACE_REPORT, SpaceUnavailable, download_check,
     require_space, tar_bytes, tree_size, zip_bytes,
 )
-from runtime_intent import RECOVERY_DELAYS, STABLE_SECONDS, RuntimeIntent
+from runtime_intent import COMPONENTS as _COMPONENTS, RECOVERY_DELAYS, STABLE_SECONDS, RuntimeIntent
 from cleanup_recovery import CleanupUnconfirmed, verify_stopped
 import runtime_cache
+import snowluma_runtime
 import retention
 
 _cancel = threading.Event()
@@ -59,14 +67,12 @@ _component_processes = {}
 _component_busy = set()
 # One bounded local request sequence per component, even across run handoffs.
 _panel_jobs = {}
+_VERSION_RETRY_SECONDS = 30
 _unsafe_stop = {}
 _desired = set()
-_installs = set()
-_updates = set()
-_backups = set()
-_restores = set()
-_uninstalls = set()
-_UNINSTALL_REQUEST = 'napcat-uninstall-request.json'
+# One pending operation per component. A newer decision supersedes unstarted work.
+_maintenance = {}
+_UNINSTALL_REQUEST = 'snowluma-uninstall-request.json'
 _RESTORE_REQUEST = 'restore-request.json'
 _revisions = {}
 _intent_store = None
@@ -75,8 +81,11 @@ _ANY_OWNER = object()
 _recovery_due = {}
 _active_component = None
 _active_cancel = None
+_active_progress = None
 _manager_ready = False
 _rootfs_name = None
+# Guest root whose resolv.conf follows Android's default network while this run owns it.
+_dns_root = None
 _resolved_paths = None
 _NODE_PROBE = ('node --version && '
     'node -e \'const fs=require("node:fs"), cp=require("node:child_process"); '
@@ -89,7 +98,21 @@ _BOOTSTRAP_SHELL = ('printf \'{"pid":%s,"run_id":"%s"}\\n\' "$$" "$KIRA_LINUX_RU
                     '> "' + HOST_STATE + '/child-$KIRA_LINUX_RUN_ID.json"; exec "$@"')
 _SYSTEM_PACKAGES = ['python3', 'python3-venv', 'python3-dev', 'build-essential',
                     'libstdc++6', 'ca-certificates', 'git']
-_COMPONENTS = ('kira', 'napcat')
+_COMPONENT_LOGS = {'kira': 'kira.log', 'snowluma': 'snowluma.log'}
+# Official Kira decodes and base64-encodes multi-MB images on worker threads. With glibc's
+# defaults each thread arena keeps those freed buffers and the mmap threshold keeps rising,
+# so RSS only climbs until restart. Two arenas and a fixed threshold return them to Android.
+# Only the Kira process gets these; values in the user's environment file still win.
+KIRA_ALLOCATOR_ENVIRONMENT = {'MALLOC_ARENA_MAX': '2', 'MALLOC_MMAP_THRESHOLD_': '131072'}
+# The official panel listens on loopback unless the user opts in from the app's environment
+# variables. The shell WebView and readiness probes always use 127.0.0.1:5267, so only
+# addresses that keep loopback reachable are accepted.
+WEBUI_HOST_VARIABLE = 'KIRA_WEBUI_HOST'
+_WEBUI_HOSTS = ('127.0.0.1', '0.0.0.0')
+# Android denies apps some /proc files that psutil and plugins read (stat, loadavg...).
+# Like proot-distro, bind harmless stand-ins over the ones the host itself cannot read.
+_PROC_STAND_INS = ('stat', 'loadavg', 'uptime', 'version', 'vmstat')
+_EXTRA_RETRY_SECONDS = 6 * 3600
 
 
 class RuntimeCompatibilityError(ValueError):
@@ -144,17 +167,19 @@ def _component_state(name, value, detail='', **extra):
 
 
 def _publish_components(home, *, expected_owner=_ANY_OWNER):
-    values = _component_snapshot()
-    running = [name for name, value in values.items() if value['state'] == 'ready']
-    preparing = any(value['state'] in ('starting', 'stopping', 'updating') for value in values.values())
-    failed = any(value['state'] == 'error' for value in values.values())
-    phase = 'starting' if preparing else 'ready' if running else 'error' if failed else 'stopped'
-    detail = '、'.join(name.capitalize() for name in running) + ' 正在手机上运行' if running else '组件已停止'
-    if preparing:
-        detail = '正在准备组件；已启动的组件继续运行'
-    elif failed:
-        detail += '；有组件失败，请查看对应日志'
-    state(home, phase, detail, 100 if not preparing else None, stage='components', _expected_owner=expected_owner)
+    # Bridge commands keep their owner reservation through the write. Ordinary
+    # monitor updates only need the lifecycle lock while taking the snapshot.
+    owner_guard = _component_lock if expected_owner is not _ANY_OWNER else nullcontext()
+    with _state_lock, owner_guard:
+        with _component_lock:
+            if expected_owner is not _ANY_OWNER and expected_owner != _service_owner:
+                return
+            components = _component_snapshot()
+            fields = _active_progress
+            if fields is None or _operation_cancel.is_set():
+                fields = _component_summary(components)
+            status = _status_document(fields, components)
+        _atomic_json(RuntimePaths(home).state / 'status.json', status)
 
 
 def _normalize_timezone(value):
@@ -242,41 +267,35 @@ def _node_warning():
 def _atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
-        os.replace(temporary, path)
-    except OSError:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    write_json(path, value)
 
 
-def state(home, value, detail='', progress=None, *, _expected_owner=_ANY_OWNER, **extra):
-    """Publish only bounded, noncredential status and the owning Android PID."""
-    result = {'state': value, 'pid': os.getpid(), 'backend': 'linux', 'timezone': _timezone, 'detail': detail, **extra}
+def _status_document(fields, components):
+    result = dict(fields, pid=os.getpid(), backend='linux', timezone=_timezone)
     if _capabilities:
         result['capabilities'] = dict(_capabilities)
     warning = _node_warning()
     if warning:
         result['warnings'] = [warning]
+    if components:
+        result.update(components=components, manager_ready=_manager_ready, rootfs=_rootfs_name, paths=_resolved_paths)
+    return result
+
+
+def state(home, value, detail='', progress=None, **extra):
+    """Publish progress from the serial setup worker."""
+    global _active_progress
+    fields = dict(state=value, detail=detail, **extra)
     if progress is not None:
-        result['progress'] = max(0, min(100, int(progress)))
+        fields['progress'] = max(0, min(100, int(progress)))
     with _state_lock:
-        if _expected_owner is not _ANY_OWNER:
-            with _component_lock:
-                if _expected_owner != _service_owner:
+        with _component_lock:
+            if _active_component is not None and value == 'starting':
+                if _operation_cancel.is_set():
                     return
-                result.update(components=_component_snapshot(), manager_ready=_manager_ready,
-                              rootfs=_rootfs_name, paths=_resolved_paths)
-                _atomic_json(RuntimePaths(home).state / 'status.json', result)
-            return
-        if _components:
-            result.update(components=_component_snapshot(), manager_ready=_manager_ready,
-                          rootfs=_rootfs_name, paths=_resolved_paths)
-        _atomic_json(RuntimePaths(home).state / 'status.json', result)
+                _active_progress = fields
+            status = _status_document(fields, _component_snapshot())
+        _atomic_json(RuntimePaths(home).state / 'status.json', status)
 
 
 def _download_progress(home, phase, detail, start, end):
@@ -320,30 +339,37 @@ def _verified_guests(home):
     return readable_generations(home)
 
 
-def _component_list(value):
-    if not isinstance(value, list) or any(name not in _COMPONENTS for name in value):
-        raise ValueError('Invalid component selection')
-    return list(dict.fromkeys(value))
-
-
 def _read_component_selection(home):
     """Use the Java-owned persisted array, including an explicit empty selection."""
     if home is None:
         return ['kira']
-    import napcat_runtime
     path = RuntimePaths(home).state / 'components.json'
     try:
-        return _component_list(read_private_json(path, 1024))
+        saved = read_private_json(path, 1024)
+        if isinstance(saved, list):
+            saved = ['snowluma' if name == 'napcat' else name for name in saved]
+        return _component_list(saved)
     except FileNotFoundError:
-        return list(_COMPONENTS) if any(napcat_runtime.has_legacy_data(root) for root in _verified_guests(home)) else ['kira']
+        return list(_COMPONENTS) if any(snowluma_runtime.metadata(root)['installed'] for root in _verified_guests(home)) else ['kira']
     except (OSError, ValueError):
         return []
 
 
+def _install_marker(path):
+    value = _read_json(path, {})
+    return value if isinstance(value, dict) else {}
+
+
+def _venv_ready(venv):
+    # A valid guest-absolute interpreter link may look broken on the Android host.
+    python = venv / 'bin/python'
+    return (_install_marker(venv / '.kira-venv.json').get('version') == 1
+            and (python.is_symlink() or python.is_file()))
+
+
 def _kira_installed(root):
     venv = root_path(root, KIRA_VENV)
-    return ((venv / '.kira-requirements.json').is_file() and (venv / '.kira-venv.json').is_file()
-            and ((venv / 'bin/python').is_file() or (venv / 'bin/python').is_symlink()))
+    return _venv_ready(venv) and bool(_install_marker(venv / '.kira-requirements.json').get('sha256'))
 
 
 def _abi_manifest(manifest, architecture):
@@ -431,9 +457,8 @@ def _prepare_rootfs(runtime, artifact, home):
     detail = '正在校验并准备内置 Linux 基础环境' if cached else '正在下载并校验 Linux 基础环境；可停止后重试续传'
     state(home, 'starting', detail, 2, stage=_PHASE)
     progress = _download_progress(home, _PHASE, detail, 2, 25)
-    require_space('rootfs-download', [Allocation('download', cache, download_bytes(artifact, cache, _cancel))],
-                  _cancel, runtime / SPACE_REPORT)
-    archive = download(artifact, cache, _cancel, progress)
+    archive = download(artifact, cache, _cancel, progress,
+                       before_transfer=download_check('rootfs-download', cache, _cancel, runtime / SPACE_REPORT))
     _PHASE = 'extract_rootfs'
     state(home, 'starting', '正在解包已校验的 Linux 环境', 27, stage=_PHASE)
     require_space('rootfs-extraction', [Allocation('rootfs-staging', runtime, tar_bytes(archive, _cancel))],
@@ -474,12 +499,12 @@ def _prepare_node(runtime, root, artifact, metadata, home):
         detail = '正在校验并准备内置 Node LTS' if cached else '正在下载并校验官方 Node LTS'
         state(home, 'starting', detail, 28, stage=_PHASE)
         progress = _download_progress(home, _PHASE, detail, 28, 35)
-        require_space('node-download', [Allocation('download', cache, download_bytes(artifact, cache, _cancel))],
-                      _cancel, runtime / SPACE_REPORT)
-        archive = download(artifact, cache, _cancel, progress, range_bytes=1024 * 1024)
+        archive = download(artifact, cache, _cancel, progress, range_bytes=1024 * 1024,
+                           before_transfer=download_check('node-download', cache, _cancel, runtime / SPACE_REPORT))
         _PHASE = 'extract_node'
         state(home, 'starting', '正在解包官方 Node、npm 与 npx', 36, stage=_PHASE)
-        require_space('node-extraction', [Allocation('node-staging', opt, tar_bytes(archive, _cancel))],
+        node_bytes = tar_bytes(archive, _cancel, strip_components=metadata['strip_components'])
+        require_space('node-extraction', [Allocation('node-staging', opt, node_bytes)],
                       _cancel, runtime / SPACE_REPORT)
         stage = opt / ('kira-node.stage-' + uuid.uuid4().hex)
         try:
@@ -539,15 +564,18 @@ def _requirements_digest(code):
 
 
 def _bootstrap_requires_network(root, code):
-    """Only uncached apt/pip steps require network; venv repair itself is local."""
-    root = Path(root)
-    return (_read_json(root / '.kira-host-packages.json', {}).get('packages') != _SYSTEM_PACKAGES
-            or _read_json(private_path(code, 'venv/.kira-requirements.json'), {}).get('sha256') != _requirements_digest(code))
+    """A rebuilt interpreter must install the core dependencies again."""
+    venv = private_path(code, 'venv')
+    return (_install_marker(Path(root) / '.kira-host-packages.json').get('packages') != _SYSTEM_PACKAGES
+            or not _venv_ready(venv)
+            or _install_marker(venv / '.kira-requirements.json').get('sha256') != _requirements_digest(code))
 
 
-def _configure_guest(root, dns_servers, *, network_required=True):
-    import certifi
-    _root_file(root, 'etc/ssl/certs/ca-certificates.crt', Path(certifi.where()).read_bytes())
+# glibc reads at most this many nameserver lines; later ones are ignored.
+_MAX_NAMESERVERS = 3
+
+
+def _dns_addresses(dns_servers):
     addresses = []
     for value in dns_servers:
         if not isinstance(value, str):
@@ -558,12 +586,35 @@ def _configure_guest(root, dns_servers, *, network_required=True):
             continue
         if address not in addresses:
             addresses.append(address)
+    return addresses[:_MAX_NAMESERVERS]
+
+
+def _write_resolv_conf(root, addresses):
+    """Replace resolv.conf in one step; glibc in running guest processes rereads a changed file."""
+    target = private_path(root, 'etc/resolv.conf')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name('.resolv.conf.' + uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_text(''.join('nameserver ' + item + '\n' for item in addresses)
+                             + 'options timeout:3 attempts:2\n', encoding='utf-8')
+        os.replace(temporary, target)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+_KIRA_NETWORK_MESSAGE = '安装 KiraAI 的 Python 和核心依赖需要联网，请联网后再次启动。'
+
+
+def _configure_guest(root, dns_servers, *, network_required=True):
+    import certifi
+    _root_file(root, 'etc/ssl/certs/ca-certificates.crt', Path(certifi.where()).read_bytes())
+    addresses = _dns_addresses(dns_servers)
     if not addresses:
-        addresses = _cached_guest_dns(root)
-    if not addresses and network_required:
-        prepared = '内置 Linux 已准备完成' if _capabilities.get('node_available') is False else '内置 Linux 与 Node 已准备完成'
-        raise RuntimeNetworkRequiredError(prepared + '；首次安装 Python 和核心依赖需要联网，请联网后再次启动。')
-    _root_file(root, 'etc/resolv.conf', ''.join('nameserver ' + item + '\n' for item in addresses[:4]) + 'options timeout:3 attempts:2\n')
+        addresses = _cached_guest_dns(root)[:_MAX_NAMESERVERS]
+    if network_required and not addresses:
+        raise RuntimeNetworkRequiredError(_KIRA_NETWORK_MESSAGE)
+    _write_resolv_conf(root, addresses)
     _root_file(root, 'etc/hosts', '127.0.0.1 localhost\n::1 localhost ip6-localhost\n')
     (root / 'dev/shm').mkdir(parents=True, exist_ok=True)
     (root / 'run/kira-host').mkdir(parents=True, exist_ok=True)
@@ -583,7 +634,7 @@ def _extract_zip(archive, destination, allowed_roots=None):
     if len(members) > 30000:
         raise ValueError('Bundled archive has too many members')
     for member in members:
-        checkpoint(_cancel)
+        checkpoint(_operation_cancel)
         name = member.filename
         relative = PurePosixPath(name)
         if (relative.is_absolute() or '..' in relative.parts or '\\' in name or '\x00' in name
@@ -606,7 +657,7 @@ def _extract_zip(archive, destination, allowed_roots=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(member) as source, target.open('wb') as output:
                 while chunk := source.read(128 * 1024):
-                    checkpoint(_cancel)
+                    checkpoint(_operation_cancel)
                     output.write(chunk)
             os.chmod(target, 0o755 if member.external_attr >> 16 & 0o111 else 0o644)
 
@@ -615,7 +666,7 @@ def _verify_file(path, metadata, *, size_key='size', sha_key='sha256'):
     if (type(metadata.get(size_key)) is not int or metadata[size_key] <= 0
             or not re.fullmatch('[0-9a-f]{64}', str(metadata.get(sha_key, '')))
             or Path(path).stat().st_size != metadata[size_key]
-            or digest(path, _cancel) != metadata[sha_key]):
+            or digest(path, _operation_cancel) != metadata[sha_key]):
         raise ValueError('Bundled official artifact failed integrity verification')
 
 
@@ -628,8 +679,8 @@ def _install_frontend(dist_zip, home, version):
     stage.mkdir()
     try:
         with zipfile.ZipFile(dist_zip) as archive:
-            require_space('kira-panel', [Allocation('panel-staging', data, zip_bytes(archive, _cancel))],
-                          _cancel, paths.state / SPACE_REPORT)
+            require_space('kira-panel', [Allocation('panel-staging', data, zip_bytes(archive, _operation_cancel))],
+                          _operation_cancel, paths.state / SPACE_REPORT)
             _extract_zip(archive, stage)
         content = stage / 'dist' if (stage / 'dist/index.html').is_file() else stage
         if not (content / 'index.html').is_file() or not (content / 'assets').is_dir():
@@ -652,8 +703,8 @@ def _stage_source(source_zip, root, home, manifest):
     paths = RuntimePaths(home, root)
     code = paths.from_guest(KIRA_PROGRAM)
     record_path = paths.state / 'official-install.json'
-    record = _read_json(record_path, {})
-    required = ['main.py', 'requirements.txt', 'core/supervisor.py', 'core/launcher.py', 'webui/app.py']
+    record = _install_marker(record_path)
+    required = runtime_cache.SOURCE_FILES
     complete = code.is_dir() and all((code / item).is_file() for item in required)
     tools = paths.from_guest('/opt/kira-host')
     pip = manifest['pipArtifact']
@@ -675,8 +726,8 @@ def _stage_source(source_zip, root, home, manifest):
     stage.mkdir()
     try:
         with zipfile.ZipFile(source_zip) as archive:
-            require_space('kira-source', [Allocation('source-staging', opt, zip_bytes(archive, _cancel))],
-                          _cancel, paths.state / SPACE_REPORT)
+            require_space('kira-source', [Allocation('source-staging', opt, zip_bytes(archive, _operation_cancel))],
+                          _operation_cancel, paths.state / SPACE_REPORT)
             _extract_zip(archive, stage, {'KiraAI', 'wheels', 'dist.zip'})
         staged_code = stage / 'KiraAI'
         if not all((staged_code / item).is_file() for item in required):
@@ -690,7 +741,7 @@ def _stage_source(source_zip, root, home, manifest):
             record = {'state': 'pending', 'initial_commit': repository['initial_commit'],
                       'version': repository['version']}
             _atomic_json(record_path, record)
-            checkpoint(_cancel)
+            checkpoint(_operation_cancel)
             os.replace(staged_code, code)
         tools.mkdir(exist_ok=True)
         wheel.parent.mkdir(exist_ok=True)
@@ -706,24 +757,83 @@ def _stage_source(source_zip, root, home, manifest):
             shutil.rmtree(stage)
 
 
-def _guest_argv(native_dir, root, home, command, run_id):
+def _guest_argv(native_dir, root, home, command, run_id, extra_environment=None):
     node_available = _capabilities.get('node_available')
     node_path = '' if node_available is False else '/opt/kira-node/bin:'
     environment = {'HOME': '/root', 'USER': 'root', 'LOGNAME': 'root',
         'PATH': KIRA_VENV + '/bin:' + node_path + '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'TZ': _timezone, 'TMPDIR': '/tmp', 'PYTHONUNBUFFERED': '1',
         'DEBIAN_FRONTEND': 'noninteractive', 'PIP_DISABLE_PIP_VERSION_CHECK': '1',
+        # Plugin installs run under official Kira's fixed pip timeout. Building sdists on a
+        # phone CPU is what exceeds it, so take an older compatible wheel when one exists.
+        'PIP_PREFER_BINARY': '1',
         'PIP_INDEX_URL': PIP_INDEX_URL, 'npm_config_registry': NPM_REGISTRY,
         'KIRA_LINUX_RUN_ID': run_id,
         'KIRA_NODE_AVAILABLE': '0' if node_available is False else '1' if node_available is True else 'unknown',
         'KIRA_LINUX_HOST_PID': str(os.getpid())}
+    environment.update(extra_environment or {})
     environment.update(load_environment(home))
     bindings = [argument for guest, physical in RuntimePaths(home, root).bindings()
                 for argument in ('-b', str(physical) + ':' + guest)]
+    overlays = [argument for physical, guest in _proc_stand_ins(home)
+                for argument in ('-b', str(physical) + ':' + guest)]
     return [str(Path(native_dir) / 'libproot.so'), '--kill-on-exit', '--link2symlink', '-0', '-r', str(root),
-            '-b', '/dev', '-b', '/proc', *bindings, '-w', KIRA_PROGRAM,
+            '-b', '/dev', '-b', '/proc', *overlays, *bindings,
+            '-w', '/' if _active_component == 'snowluma' else KIRA_PROGRAM,
             '/usr/bin/env', '-i', *(key + '=' + value for key, value in environment.items()),
             '/bin/sh', '-c', _BOOTSTRAP_SHELL, 'kira-bootstrap', *map(str, command)]
+
+
+def _boot_seconds():
+    try:
+        return max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME))
+    except (AttributeError, OSError):
+        return max(0.0, time.monotonic())
+
+
+def _proc_stand_in(name):
+    """Plausible, static content in the kernel's format; counters are zero, times are real."""
+    uptime = _boot_seconds()
+    if name == 'stat':
+        cpus = max(1, os.cpu_count() or 1)
+        zero = ' 0' * 10
+        lines = ['cpu ' + zero] + ['cpu%d%s' % (index, zero) for index in range(cpus)]
+        lines += ['intr 0', 'ctxt 0', 'btime %d' % int(time.time() - uptime), 'processes 0',
+                  'procs_running 1', 'procs_blocked 0', 'softirq 0' + ' 0' * 10]
+        return '\n'.join(lines) + '\n'
+    if name == 'loadavg':
+        return '0.00 0.00 0.00 1/1 1\n'
+    if name == 'uptime':
+        return '%.2f 0.00\n' % uptime
+    if name == 'version':
+        uname = os.uname()
+        return 'Linux version %s (android) %s\n' % (uname.release, uname.version)
+    if name == 'vmstat':
+        return ''.join(key + ' 0\n' for key in ('nr_free_pages', 'pgpgin', 'pgpgout', 'pswpin', 'pswpout',
+                                                 'pgfault', 'pgmajfault'))
+    raise ValueError('Unknown /proc stand-in')
+
+
+def _proc_stand_ins(home, proc=Path('/proc')):
+    """Return (physical, guest) binds for /proc files this app process may not read."""
+    overlays = []
+    folder = None
+    for name in _PROC_STAND_INS:
+        try:
+            with (proc / name).open('rb') as stream:
+                stream.read(1)
+            continue
+        except OSError:
+            pass
+        if folder is None:
+            folder = private_path(RuntimePaths(home).state, 'proc')
+            folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        temporary = folder / (name + '.tmp')
+        temporary.write_text(_proc_stand_in(name), encoding='utf-8')
+        os.replace(temporary, target)
+        overlays.append((target, '/proc/' + name))
+    return overlays
 
 
 class _ProcChild:
@@ -797,12 +907,9 @@ def _terminate_owned(proc, home, run_id, timeout=8):
         try: child.terminate()
         except Exception: pass
     try:
-        if proc.poll() is not None:
-            pass
-        elif hasattr(os, 'killpg'):
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
+        if proc.poll() is None:
+            if hasattr(os, 'killpg'): os.killpg(proc.pid, signal.SIGTERM)
+            else: proc.terminate()
     except ProcessLookupError:
         pass
     try:
@@ -823,16 +930,16 @@ def _terminate_owned(proc, home, run_id, timeout=8):
         proc.kill()
         proc.wait(timeout=3)
     deadline = time.monotonic() + 2
-    while _owned_children(proc, run_id) and time.monotonic() < deadline:
+    while _owned_children(proc, run_id):
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Owned guest processes remain after stop; further starts are unsafe')
         time.sleep(0.05)
-    if _owned_children(proc, run_id):
-        raise RuntimeError('Owned guest processes remain after stop; further starts are unsafe')
     marker_path = RuntimePaths(home).state / ('child-' + run_id + '.json')
     try: marker_path.unlink(missing_ok=True)
     except OSError: pass
 
 
-def _spawn(native_dir, root, home, environment, command, log):
+def _spawn(native_dir, root, home, environment, command, log, extra_environment=None):
     global _process, _run_id
     checkpoint(_operation_cancel)
     run_id = uuid.uuid4().hex
@@ -840,7 +947,7 @@ def _spawn(native_dir, root, home, environment, command, log):
         checkpoint(_operation_cancel)
         if _process is not None:
             raise ProcessCleanupError('Previous command ownership has not been released')
-        process = subprocess.Popen(_guest_argv(native_dir, root, home, command, run_id),
+        process = subprocess.Popen(_guest_argv(native_dir, root, home, command, run_id, extra_environment),
                                    cwd=str(home), env=environment, stdin=subprocess.DEVNULL,
                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         _process, _run_id = process, run_id
@@ -857,9 +964,6 @@ def _command(native_dir, root, home, environment, command, log, timeout=1800):
         tool = 'install' if '--no-index' in command else 'pip'
     parser = DependencyProgress(tool) if tool else None
     monitor = None
-    baseline = _read_json(RuntimePaths(home).state / 'status.json', {})
-    if not isinstance(baseline, dict):
-        baseline = {}
     def publish(event):
         try:
             state(home, 'starting', baseline.get('detail', '正在准备运行依赖'),
@@ -868,6 +972,9 @@ def _command(native_dir, root, home, environment, command, log, timeout=1800):
             # Progress reporting must never skip process-group cleanup.
             pass
     if parser:
+        baseline = _read_json(RuntimePaths(home).state / 'status.json', {})
+        if not isinstance(baseline, dict):
+            baseline = {}
         publish(parser.snapshot())
         if isinstance(getattr(log, 'name', None), (str, os.PathLike)):
             try:
@@ -875,10 +982,15 @@ def _command(native_dir, root, home, environment, command, log, timeout=1800):
                 monitor = ProgressLogTail(log.name, log.tell(), parser)
             except OSError:
                 pass
-    def poll_progress():
+    def poll_progress(*, final=False):
         if monitor is not None:
             try:
-                for event in monitor.poll():
+                if final:
+                    event = monitor.final_progress(lambda: checkpoint(_operation_cancel))
+                else:
+                    events = monitor.poll()
+                    event = events[-1] if events else None
+                if event is not None:
                     publish(event)
             except OSError:
                 pass
@@ -898,20 +1010,24 @@ def _command(native_dir, root, home, environment, command, log, timeout=1800):
             if time.monotonic() >= deadline:
                 raise TimeoutError('Linux bootstrap step exceeded its deadline')
             _cancel.wait(0.2)
-        poll_progress()
+        poll_progress(final=True)
         if process.returncode:
+            # A cancellation may arrive between the last loop check and process exit.
+            checkpoint(_operation_cancel)
             raise RuntimeError('Linux bootstrap command failed with exit code ' + str(process.returncode))
         success = True
     finally:
-        if parser:
-            publish(parser.finish(success))
-        _cleanup_owned(process, home, run_id, log)
+        try:
+            if parser:
+                publish(parser.finish(success))
+        finally:
+            _cleanup_owned(process, home, run_id, log)
 
 
 def _bootstrap(native_dir, root, home, environment, code, log, *, node_prepared=True):
     global _PHASE
     marker = root / '.kira-host-packages.json'
-    if _read_json(marker, {}).get('packages') != _SYSTEM_PACKAGES:
+    if _install_marker(marker).get('packages') != _SYSTEM_PACKAGES:
         _PHASE = 'system_packages'
         state(home, 'starting', '首次安装 Linux Python 和系统依赖，请保持网络', 38, stage=_PHASE)
         _command(native_dir, root, home, environment, ['/usr/bin/apt-get', '-o', 'APT::Status-Fd=3', 'update'], log)
@@ -938,23 +1054,122 @@ def _bootstrap(native_dir, root, home, environment, code, log, *, node_prepared=
     venv = private_path(code, 'venv')
     marker = venv / '.kira-requirements.json'
     venv_marker = venv / '.kira-venv.json'
-    if (not venv_marker.is_file()
-            or (not (venv / 'bin/python').exists() and not (venv / 'bin/python').is_symlink())):
+    progress_pip = venv / '.kira-pip-progress.json'
+    if not _venv_ready(venv):
+        # Invalidate before running venv. An interrupted command can already have
+        # recreated bin/python, while neither pip step has run in the new environment.
+        for stale in (venv_marker, progress_pip, marker):
+            stale.unlink(missing_ok=True)
         state(home, 'starting', '正在创建独立 Python 环境', 58, stage=_PHASE)
         _command(native_dir, root, home, environment, ['/usr/bin/python3', '-m', 'venv', KIRA_VENV], log)
         _atomic_json(venv_marker, {'version': 1})
-    progress_pip = venv / '.kira-pip-progress.json'
-    if _read_json(progress_pip, {}).get('version') != '26.3':
+    if _install_marker(progress_pip).get('version') != '26.3':
         state(home, 'starting', '正在离线安装依赖下载进度支持', 61, stage=_PHASE)
         _command(native_dir, root, home, environment, [KIRA_VENV + '/bin/python', '-m', 'pip', 'install',
             '--no-index', '--no-deps', '/opt/kira-host/wheels/pip-26.3-py3-none-any.whl'], log)
         _atomic_json(progress_pip, {'version': '26.3'})
-    if _read_json(marker, {}).get('sha256') != required_digest:
+    if _install_marker(marker).get('sha256') != required_digest:
         state(home, 'starting', '首次下载并安装 KiraAI Python 依赖；中断后可重试', 65, stage=_PHASE)
         _command(native_dir, root, home, environment, [KIRA_VENV + '/bin/python', '-m', 'pip', 'install',
             '--progress-bar=raw', '--timeout', '30', '--retries', '2',
             '-r', KIRA_REQUIREMENTS], log)
         _atomic_json(marker, {'sha256': required_digest})
+
+
+def _install_extra_packages(native_dir, root, home, environment, log):
+    """Install optional plugin packages; report and continue instead of failing the start."""
+    global _PHASE
+    def note(message):
+        log.write(('Optional packages: ' + message + '\n').encode('utf-8'))
+    paths = RuntimePaths(home, root)
+    outcomes, due = [], []
+    installed = guest_packages.installed(root)
+    try:
+        builtin, reasons = guest_packages.builtin(paths.data / 'plugins', installed)
+    except OSError as error:
+        note('plugin scan failed (' + type(error).__name__ + '); retrying on next start')
+        builtin, reasons = list(guest_packages.FONT_PACKAGES), ['fonts']
+        outcomes.append('failed')
+    groups = [('builtin', builtin, reasons)]
+    try:
+        extra = guest_packages.user_packages(load_environment(home))
+    except (guest_packages.PackageListError, EnvironmentConfigurationError) as error:
+        # Only the user's own list is skipped; fonts and browser libraries still install.
+        note(str(error))
+        outcomes.append('invalid')
+    else:
+        extra = [name for name in extra if name not in builtin]
+        if extra:
+            groups.append(('user', extra, [guest_packages.USER_VARIABLE]))
+    for key, packages, why in groups:
+        pending = [name for name in packages if name not in installed]
+        if not pending:
+            continue
+        attempt_path = paths.state / ('extra-packages-attempt-' + key + '.json')
+        attempt = _read_json(attempt_path, {})
+        if (isinstance(attempt, dict) and attempt.get('packages') == pending
+                and isinstance(attempt.get('failed_at'), (int, float))
+                and 0 <= time.time() - attempt['failed_at'] < _EXTRA_RETRY_SECONDS):
+            note('skipped until the retry window ends: ' + ' '.join(pending))
+            outcomes.append('deferred')
+        else:
+            due.append((pending, why, attempt_path))
+
+    def failed(error, batch):
+        checkpoint(_operation_cancel)
+        if not isinstance(error, (RuntimeError, TimeoutError, OSError)):
+            raise error
+        note('failed (' + type(error).__name__ + '): ' + str(error))
+        for pending, _, attempt_path in batch:
+            try:
+                _atomic_json(attempt_path, {'packages': pending, 'failed_at': time.time()})
+            except OSError:
+                pass
+            outcomes.append('failed')
+
+    if due and not _cached_guest_dns(root):
+        note('no network configuration; will retry on a later start')
+        outcomes.append('offline')
+        due = []
+    if due:
+        _PHASE = 'extra_packages'
+        state(home, 'starting', '正在安装插件需要的系统组件（' + ', '.join(why for _, group, _ in due for why in group)
+              + '）；失败不影响 KiraAI 启动', 67, stage=_PHASE)
+        try:
+            _command(native_dir, root, home, environment, ['/usr/bin/apt-get', '-o', 'APT::Status-Fd=3', 'update'],
+                     log, timeout=600)
+            _command(native_dir, root, home, environment, ['/usr/bin/dpkg', '--configure', '-a'], log, timeout=600)
+        except (InstallationCancelled, ProcessCleanupError):
+            raise
+        except Exception as error:
+            failed(error, due)
+            due = []
+    for pending, why, attempt_path in due:
+        note('installing for ' + ', '.join(why) + ': ' + ' '.join(pending))
+        try:
+            _command(native_dir, root, home, environment, ['/usr/bin/apt-get', '-o', 'APT::Status-Fd=3', '-y',
+                     '--no-install-recommends', 'install', *pending], log)
+        except (InstallationCancelled, ProcessCleanupError):
+            raise
+        except Exception as error:
+            failed(error, [(pending, why, attempt_path)])
+            continue
+        try:
+            guest_packages.record(root, pending)
+        except OSError as error:
+            note('installed but could not save package cache (' + type(error).__name__ + ')')
+            outcomes.append('failed')
+            continue
+        try:
+            attempt_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        note('installed')
+        outcomes.append('installed')
+    for result in ('failed', 'offline', 'invalid', 'deferred', 'installed'):
+        if result in outcomes:
+            return {'state': result}
+    return {'state': 'ready'}
 
 
 def _ready(deadline=None):
@@ -981,13 +1196,27 @@ def _configure_webui(home):
     else:
         config = {'access_token': secrets.token_urlsafe(32)}
     first_configuration = not path.exists()
-    config.update(host='127.0.0.1', port=5267)
+    config.update(host=_webui_host(home)[0], port=5267)
     _atomic_json(path, config)
     remember_initial_token(home, 'kira', config.get('access_token') if first_configuration else None)
 
 
+def _webui_host(home):
+    """Return (effective, requested) listener host from the app's environment variables."""
+    requested = load_environment(home).get(WEBUI_HOST_VARIABLE, '127.0.0.1').strip()
+    return (requested if requested in _WEBUI_HOSTS else '127.0.0.1'), requested
+
+
+def _note_webui_host(home, log):
+    host, requested = _webui_host(home)
+    if requested != host:
+        log.write(('Ignored ' + WEBUI_HOST_VARIABLE + '; the panel stays on 127.0.0.1 '
+                   '(accepted values: ' + ', '.join(_WEBUI_HOSTS) + ')\n').encode('utf-8'))
+
+
 def _official_command():
-    return [KIRA_VENV + '/bin/python', '-u', KIRA_PROGRAM + '/main.py', '--data-dir', KIRA_DATA]
+    return ['/usr/bin/env', 'KIRA_LAUNCH_SOURCE=android',
+            KIRA_VENV + '/bin/python', '-u', KIRA_PROGRAM + '/main.py', '--data-dir', KIRA_DATA]
 
 
 def _check_panel_port(port=5267):
@@ -1105,7 +1334,9 @@ def _stop_component(name, *, failure=None, claimed=False, expected=None, abnorma
                         _desired.discard(name)
                         _persist_cleanup_blocker(name)
                 return False
-            if record['log'] is not None: record['log'].close()
+            if record['log'] is not None:
+                with suppress(OSError):
+                    record['log'].close()
         with _component_lock:
             if not _matches_component_owner(_component_processes.get(name), owner):
                 return False
@@ -1125,16 +1356,7 @@ def _stop_component(name, *, failure=None, claimed=False, expected=None, abnorma
 
 def control(component, action, owner_token=None):
     """Accept bridge commands without waiting for the serial installation worker."""
-    if component not in (*_COMPONENTS, 'all') or action not in ('start', 'stop', 'restart', 'install', 'update', 'backup', 'restore', 'uninstall'):
-        raise ValueError('Unsupported component action')
-    if action in ('install', 'update') and component != 'napcat':
-        raise ValueError('Only local NapCat uses this installation action')
-    if action == 'backup' and component != 'kira':
-        raise ValueError('NapCat update already includes its backup')
-    if action == 'restore' and component != 'kira':
-        raise ValueError('Only Kira backups can be restored')
-    if action == 'uninstall' and component != 'napcat':
-        raise ValueError('Only the local NapCat program can be uninstalled')
+    policy.validate_command(component, action)
     if component == 'all' and action == 'stop':
         return stop(True, owner_token)
     with _component_lock:
@@ -1153,24 +1375,16 @@ def control(component, action, owner_token=None):
                 status['selected'] = selected
                 changed = True
         accepted = []
+        wanted = policy.desired_after(action)
         for name in names:
-            installed = _components[name].get('installed', False)
-            if action in ('start', 'restart', 'install') and name not in selection:
-                continue
-            if name == 'napcat':
-                if action in ('start', 'restart', 'update') and not installed:
-                    continue
-                if action == 'install' and (installed or name in _installs or _active_component == name):
-                    continue
-            if action == 'start' and name in _desired and name not in _recovery_due: continue
-            accepted.append(name)
+            if policy.accepts(name, action, selected=name in selection,
+                              installed=_components[name].get('installed', False),
+                              installing=_maintenance.get(name) == 'install' or _active_component == name,
+                              desired=name in _desired, recovering=name in _recovery_due):
+                accepted.append(name)
         if _intent_store is not None and accepted:
-            intent_changes = {name: {'revision': _revisions[name] + 1} for name in accepted}
-            if action in ('start', 'restart', 'install', 'stop', 'uninstall'):
-                for name, change in intent_changes.items():
-                    blocked = _intent_store.values[name]['blocked']
-                    change.update(wanted=action not in ('stop', 'uninstall'), attempts=0,
-                                  blocked=blocked if blocked == 'cleanup_unconfirmed' else None)
+            intent_changes = {name: policy.intent_change(_revisions[name], _intent_store.values[name]['blocked'], wanted)
+                              for name in accepted}
             try:
                 _intent_store.commit(intent_changes)
             except OSError:
@@ -1181,31 +1395,22 @@ def control(component, action, owner_token=None):
             _revisions[name] += 1
             _recovery_due.pop(name, None)
             _components[name].pop('health', None)
-            if action in ('start', 'restart'): _desired.add(name)
-            elif action == 'stop':
+            if wanted is True:
+                _desired.add(name)
+            elif wanted is False:
                 _desired.discard(name)
-                _installs.discard(name)
-                _updates.discard(name)
-                _backups.discard(name)
-                _restores.discard(name)
-                _uninstalls.discard(name)
+            if action in policy.MAINTENANCE_TARGETS:
+                _maintenance[name] = action
+            elif action == 'stop' or _maintenance.get(name) == 'uninstall':
+                _maintenance.pop(name, None)
+            if action == 'stop':
                 _components[name]['installing'] = False
             elif action == 'install':
-                _installs.add(name)
-                _desired.add(name)
-                _component_state(name, 'starting', '正在准备安装本机 NapCat', installing=True,
+                _component_state(name, 'starting', '正在准备安装本机 SnowLuma', installing=True,
                                  install_failed=False, error=None)
-            elif action == 'update': _updates.add(name)
-            elif action == 'backup': _backups.add(name)
-            elif action == 'restore': _restores.add(name)
-            elif action == 'uninstall':
-                _desired.discard(name)
-                _installs.discard(name)
-                _updates.discard(name)
-                _uninstalls.add(name)
             if _active_component == name and _active_cancel is not None:
                 _active_cancel.set()
-            if action in ('stop', 'restart', 'update', 'backup', 'restore', 'uninstall') and name not in _component_busy:
+            if action not in ('start', 'install') and name not in _component_busy:
                 _component_busy.add(name)
                 claimed.append(name)
     for name in claimed: _stop_component(name, claimed=True)
@@ -1234,13 +1439,16 @@ def _kira_version(home, deadline=None):
         token = json.loads(body)['access_token']
         status, body = request(5267, '/api/version', headers={'Authorization': 'Bearer ' + token},
                                deadline=deadline)
-        return str(json.loads(body)['version'])[:80] if status == 200 else '未知'
+        version = json.loads(body)['version'] if status == 200 else None
+        if isinstance(version, str) and version.strip():
+            return version.strip()[:80]
+        return '未知'
     except Exception:
         return '未知'
 
 
-def _napcat_ready(deadline=None):
-    return probe(6099, deadline=deadline)
+def _snowluma_ready(deadline=None):
+    return snowluma_runtime.ready(deadline_after() if deadline is None else deadline)
 
 
 def _observes_panel(name, owner):
@@ -1261,10 +1469,12 @@ def _start_panel_job(home, name, owner, kind):
         try:
             if kind == 'version':
                 outcome = _kira_version(home, deadline)
+            elif name == 'snowluma':
+                outcome = _snowluma_ready(deadline)
             elif kind == 'startup':
-                outcome = (_ready if name == 'kira' else _napcat_ready)(deadline)
+                outcome = _ready(deadline)
             else:
-                outcome = probe(5267 if name == 'kira' else 6099, deadline=deadline)
+                outcome = probe(5267, deadline=deadline)
         except Exception:
             # A failed observation is evidence about the endpoint, not its process.
             pass
@@ -1320,12 +1530,18 @@ def _publish_panel_observations(home, names):
                 record.pop('observation_unpublished', None)
 
 
+def _ready_detail(name):
+    if name == 'snowluma':
+        return 'SnowLuma 面板和 QQ 画面已启动，请在 QQ 中登录并配置 OneBot'
+    return '官方面板已就绪'
+
+
 def _observe_panels(home, boot_count):
     """Consume completed jobs and dispatch due work without waiting on any endpoint."""
     ready_unpublished = []
     observation_unpublished = set()
     with _component_lock:
-        for name in ('kira', 'napcat'):
+        for name in ('kira', 'snowluma'):
             record = _component_processes.get(name)
             owner = _component_owner(record)
             current = _observes_panel(name, owner)
@@ -1338,7 +1554,7 @@ def _observe_panels(home, boot_count):
                         record['ready'] = True
                         record['ready_since'] = finished
                         version = {'version': '未知'} if name == 'kira' else {}
-                        _component_state(name, 'ready', '官方面板已就绪', **version)
+                        _component_state(name, 'ready', _ready_detail(name), **version)
                         record['ready_unpublished'] = True
                     elif kind == 'version':
                         _components[name]['version'] = outcome
@@ -1368,9 +1584,10 @@ def _observe_panels(home, boot_count):
                 observation_unpublished.add(name)
             if not available:
                 continue
-            if name == 'kira' and not record.get('version_requested'):
+            if (name == 'kira' and _components[name].get('version', '未知') == '未知'
+                    and time.monotonic() >= record.get('next_version_check', 0)):
+                record['next_version_check'] = time.monotonic() + _VERSION_RETRY_SECONDS
                 _start_panel_job(home, name, owner, 'version')
-                record['version_requested'] = name in _panel_jobs
             elif now is not None and now >= record.get('next_health_ms', 0):
                 _start_panel_job(home, name, owner, 'health')
                 record['next_health_ms'] = now + PROBE_INTERVAL_MS
@@ -1410,8 +1627,9 @@ def _backup_kira(native_dir, root, home, environment, log):
         '--exclude=' + KIRA_VENV[1:], '--exclude=__pycache__', '-C', '/', KIRA_PROGRAM[1:], KIRA_DATA[1:]], log)
     checkpoint(_operation_cancel)
     _, warnings = finalize_backup(folder, name, _operation_cancel)
-    for warning in warnings:
-        log.write(('Kira backup: ' + warning + '\n').encode('utf-8'))
+    with suppress(OSError):
+        for warning in warnings:
+            log.write(('Kira backup: ' + warning + '\n').encode('utf-8'))
     _component_state('kira', 'stopped', '备份已完成；旧备份清理未全部完成，请查看备份管理' if warnings
                      else '备份已验证，最多保留两份完整备份', backup='backups/' + name)
 
@@ -1456,23 +1674,16 @@ def _restore_kira(root, home, log):
         swapping = _read_json(work / 'journal.json', {}).get('state') == 'swapping'
         raise RestoreFailed('恢复在切换目录时中断，下次启动会自动回滚或完成，详情见 kira.log' if swapping
                             else '恢复未完成，当前程序和数据没有改动，详情见 kira.log') from error
-    log.write(('Kira restore: ' + filename + ' restored; previous program and data kept in ' + result['previous'] + '\n').encode('utf-8'))
-    _component_state('kira', 'stopped', '已从备份恢复；恢复前的程序和数据保留了一份', installed=_kira_installed(root),
+    with suppress(OSError):
+        log.write(('Kira restore: ' + filename + ' restored; previous program and data kept in ' + result['previous'] + '\n').encode('utf-8'))
+    detail = '已从备份恢复；旧副本未完全清理' if result['cleanup_pending'] else '已从备份恢复；恢复前的程序和数据保留了一份'
+    _component_state('kira', 'stopped', detail, installed=_kira_installed(root),
                      restored='backups/' + filename, version=None)
 
 
 def _apply_retention(home, root):
-    import napcat_runtime
-    meta = napcat_runtime.metadata(root)
-    if meta['installed']:
-        qq = [item.filename for item in napcat_runtime.QQ_ARTIFACTS.values() if meta['qq_version'] in item.filename]
-        current = ('NapCat.Shell-' + meta['version'] + '.zip', napcat_runtime.INSTALLER.filename, *qq)
-    else:
-        # Nothing installed: keep what a reinstall of the bundled baseline would download.
-        current = (napcat_runtime.SHELL.filename, napcat_runtime.INSTALLER.filename,
-                   *(item.filename for item in napcat_runtime.QQ_ARTIFACTS.values()))
     try:
-        retention.apply(home, root, _cancel, napcat_current=current)
+        retention.apply(home, root, _cancel, current=snowluma_runtime.cache_names())
     except InstallationCancelled:
         raise
     except Exception as error:
@@ -1484,35 +1695,26 @@ def _apply_retention(home, root):
             pass
 
 
-def _uninstall_napcat(root, home, log):
-    """Remove the stopped local NapCat program as the Java-written one-shot request specifies."""
-    import napcat_runtime
+def _uninstall_snowluma(root, home, command, log):
     request_path = RuntimePaths(home, root).state / _UNINSTALL_REQUEST
-    invalid = '卸载请求无效，请在菜单里重新选择卸载本机 NapCat'
+    invalid = '卸载请求无效，请在菜单里重新选择卸载本机 SnowLuma'
     try:
         request = read_private_json(request_path, 1024)
     except (OSError, ValueError):
-        raise napcat_runtime.UninstallRefused(invalid) from None
+        raise snowluma_runtime.SetupError(invalid) from None
     finally:
         if not request_path.is_dir():
             request_path.unlink(missing_ok=True)
-    if (not isinstance(request, dict) or request.get('schema') != 'napcat-uninstall-request/v1'
-            or type(request.get('delete_qq_data')) is not bool):
-        raise napcat_runtime.UninstallRefused(invalid)
-    delete_qq_data = request['delete_qq_data']
-    state(home, 'starting', '正在保留 NapCat 配置与插件并卸载本机 NapCat', stage='napcat_uninstall')
-    result = napcat_runtime.uninstall(root, home, _operation_cancel, delete_qq_data=delete_qq_data)
-    removed = sum(result.get('removed_bytes', {}).values())
-    log.write(('NapCat uninstall: removed ' + str(removed) + ' bytes; QQ data '
-               + ('deleted' if delete_qq_data else 'kept') + '\n').encode('utf-8'))
-    _component_state('napcat', 'stopped', '本机 NapCat 已卸载，配置和插件已保留，重新安装时自动恢复；'
-                     + ('QQ 登录数据已删除' if delete_qq_data else 'QQ 登录数据已保留'),
+    if request != {'schema': 'snowluma-uninstall-request/v1'}:
+        raise snowluma_runtime.SetupError(invalid)
+    state(home, 'starting', '正在卸载 SnowLuma 程序，保留账号和配置', stage='snowluma_uninstall')
+    snowluma_runtime.uninstall(root, command, log, _operation_cancel)
+    _component_state('snowluma', 'stopped', 'SnowLuma 程序已卸载，账号和配置已保留',
                      installed=False, installing=False, install_failed=False, version=None, qq_version=None, error=None)
 
 
-def _start_component(name, native_dir, root, home, environment, code, *, node_prepared):
-    global _active_component, _active_cancel, _process, _PHASE
-    import napcat_runtime
+def _start_component(name, native_dir, root, home, environment, prepare_kira, *, node_prepared):
+    global _active_component, _active_cancel, _active_progress, _process, _PHASE
     selection = _read_component_selection(home)
     with _component_lock:
         if _unsafe_stop or _cleanup_blocked() or name in _component_busy or _cancel.is_set():
@@ -1521,49 +1723,70 @@ def _start_component(name, native_dir, root, home, environment, code, *, node_pr
         if retry is not None and retry[0] == _revisions[name] and time.monotonic() < retry[1]:
             return
         _recovery_due.pop(name, None)
+        action = _maintenance.pop(name, None)
         if (name not in selection or _manual_stop(home)) and name in _desired:
             _desired.discard(name)
-            _installs.discard(name)
+            if action == 'install':
+                action = None
             _component_state(name, 'stopped', '组件未请求运行', selected=name in selection)
         wanted = name in _desired
-        installing = name in _installs
-        updating = name in _updates
-        backing_up = name in _backups
-        restoring = name in _restores
-        uninstalling = name in _uninstalls
-        if not (wanted or updating or backing_up or restoring or uninstalling):
+        if not (wanted or action):
             return
         revision = _revisions[name]
         _active_component, _active_cancel = name, threading.Event()
-        _installs.discard(name)
-        _updates.discard(name)
-        _backups.discard(name)
-        _restores.discard(name)
-        _uninstalls.discard(name)
-    log_path = RuntimePaths(home).state / (name + '.log')
-    try:
-        retention.rotate_log(log_path)
-    except OSError:
-        pass
-    log = log_path.open('ab', buffering=0)
+    completed = None
+    log = None
     keep_log = False
     try:
-        if uninstalling:
-            _uninstall_napcat(root, home, log)
+        log_path = RuntimePaths(home).state / _COMPONENT_LOGS[name]
+        with suppress(OSError):
+            retention.rotate_log(log_path)
+        log = log_path.open('ab', buffering=0)
+        if action == 'uninstall':
+            _component_state(name, 'uninstalling', '正在卸载 SnowLuma', install_failed=False, error=None)
+            def command(argv, stream):
+                return _command(native_dir, root, home, environment, argv, stream)
+            _uninstall_snowluma(root, home, command, log)
             return
-        _component_state(name, 'updating' if updating else 'starting', '正在准备 ' + name.capitalize(), error=None)
-        if backing_up:
-            _backup_kira(native_dir, root, home, environment, log)
-        if restoring:
-            _restore_kira(root, home, log)
-        if (backing_up or restoring) and not wanted: return
+        _component_state(name, 'updating' if action == 'update' else 'starting',
+                         '正在准备 ' + ('SnowLuma' if name == 'snowluma' else 'KiraAI'), error=None)
         if name == 'kira':
+            # A running SnowLuma peer may keep this service alive after an interrupted swap.
+            recover_restore(home)
+            if action == 'backup':
+                _backup_kira(native_dir, root, home, environment, log)
+                completed = '备份已完成'
+            elif action == 'restore':
+                _restore_kira(root, home, log)
+                completed = '备份已恢复'
+            if not wanted:
+                return
+            action = None
+            checkpoint(_operation_cancel)
+            code = prepare_kira()
             _configure_webui(home)
+            _note_webui_host(home, log)
             _bootstrap(native_dir, root, home, environment, code, log, node_prepared=node_prepared)
-            _component_state(name, 'starting', 'KiraAI 环境已准备', installed=True)
+            extras = _install_extra_packages(native_dir, root, home, environment, log)
+            try:
+                linked = link_program_data(code, RuntimePaths(home).data, KIRA_DATA)
+            except OSError as error:
+                # Plugins then write relative data/ paths inside the program tree, as before.
+                linked = {'state': 'failed'}
+                log.write(('Could not link ' + KIRA_PROGRAM + '/data: ' + type(error).__name__ + '\n').encode('utf-8'))
+            if linked.get('state') == 'linked':
+                log.write(('Linked ' + KIRA_PROGRAM + '/data to ' + KIRA_DATA + ' (moved ' + str(linked['moved'])
+                           + ' misplaced entries' + (', kept the rest in ' + linked['leftover'] if linked['leftover'] else '')
+                           + ')\n').encode('utf-8'))
+            detail = 'KiraAI 环境已准备'
+            if extras.get('state') in ('failed', 'offline', 'invalid', 'deferred'):
+                detail += '；插件需要的系统组件未装好，已跳过，详见 kira.log'
+            _component_state(name, 'starting', detail, installed=True, extra_packages=extras.get('state'))
             argv, port = _official_command(), 5267
         else:
-            if installing or updating:
+            if _capabilities.get('node_available') is False:
+                raise snowluma_runtime.SetupError('SnowLuma 需要可运行的 Node.js，请先修复 Linux 环境')
+            if action in ('install', 'update'):
                 def command(argv, stream, timeout=1800):
                     return _command(native_dir, root, home, environment, argv, stream, timeout=timeout)
 
@@ -1572,22 +1795,20 @@ def _start_component(name, native_dir, root, home, environment, code, *, node_pr
                     _PHASE = stage
                     state(home, 'starting', detail, progress, stage=stage, **extra)
 
-                metadata = napcat_runtime.ensure(root, home, command, log, _operation_cancel, publish, updating=updating)
+                metadata = snowluma_runtime.ensure(root, home, command, log, _operation_cancel, publish,
+                                                   updating=action == 'update')
             else:
-                metadata = napcat_runtime.metadata(root)
-                pending = napcat_runtime.installation_pending(root)
-                if not metadata['installed'] or pending:
-                    _component_state(name, 'error', '本机 NapCat 安装不完整，请手动安装', installed=False,
-                                     install_failed=pending)
-                    with _component_lock:
-                        if _revisions[name] == revision: _desired.discard(name)
-                    return
-                napcat_runtime.configure_local(root)
-            argv, port = napcat_runtime.official_command(), 6099
-            _component_state(name, 'starting', 'NapCat 安装已验证', version=metadata.get('version'),
-                qq_version=metadata.get('qq_version'), installed=True, installing=False, install_failed=False,
-                config_path=napcat_runtime.token_path(root).relative_to(root).as_posix())
-            installing = False
+                checkpoint(_operation_cancel)
+                snowluma_runtime.resume_program(root)
+                metadata = snowluma_runtime.metadata(root)
+            if not metadata['installed']:
+                raise snowluma_runtime.SetupError('本机 SnowLuma 未安装或文件不完整，请重新安装')
+            # A later launch error must not roll back the installation status.
+            _component_state(name, 'starting', 'SnowLuma 安装已验证', **metadata, backend='snowluma',
+                             installing=False, install_failed=False, screen_port=snowluma_runtime.SCREEN_PORT)
+            if action in ('install', 'update'):
+                completed = 'SnowLuma 已安装' if action == 'install' else 'SnowLuma 已修复'
+            action = None
         checkpoint(_operation_cancel)
         with _component_lock:
             if _revisions[name] != revision: raise InstallationCancelled()
@@ -1595,57 +1816,82 @@ def _start_component(name, native_dir, root, home, environment, code, *, node_pr
         if not wanted:
             _component_state(name, 'stopped', '维护完成，组件保持停止')
             return
+        if name == 'snowluma':
+            snowluma_runtime.prepare_launch(home)
+            argv, port = snowluma_runtime.official_command(), snowluma_runtime.PANEL_PORT
+            _check_panel_port(snowluma_runtime.SCREEN_PORT)
+            _check_panel_port(snowluma_runtime.VNC_PORT)
         _check_panel_port(port)
-        process, run_id = _spawn(native_dir, root, home, environment, argv, log)
+        process, run_id = _spawn(native_dir, root, home, environment, argv, log,
+                                 extra_environment=KIRA_ALLOCATOR_ENVIRONMENT if name == 'kira' else None)
         with _component_lock:
-            if _operation_cancel.is_set() or _revisions[name] != revision:
-                _cleanup_owned(process, home, run_id, log)
-                raise InstallationCancelled()
-            _component_processes[name] = {'process': process, 'run_id': run_id, 'log': log,
-                'revision': revision, 'deadline': time.monotonic() + 240, 'ready': False}
-            _component_state(name, 'starting', '正在启动官方 ' + name.capitalize(), pid=process.pid, port=port)
-            _components[name]['run_id'] = run_id
-            keep_log = True
-        with _process_lock:
-            if _process is process: _process = None
+            if not _operation_cancel.is_set() and _revisions[name] == revision:
+                _component_processes[name] = {'process': process, 'run_id': run_id, 'log': log,
+                    'revision': revision, 'deadline': time.monotonic() + 240, 'ready': False}
+                _component_state(name, 'starting', '正在启动 ' + ('SnowLuma' if name == 'snowluma' else 'KiraAI'),
+                                 pid=process.pid, port=port, run_id=run_id)
+                keep_log = True
+                with _process_lock:
+                    if _process is process: _process = None
+        if not keep_log:
+            # Termination may wait for the guest. Leave the peer's controls and health monitor free.
+            _cleanup_owned(process, home, run_id, log)
+            raise InstallationCancelled()
     except InstallationCancelled:
-        if name == 'napcat' and (installing or updating):
-            pending = napcat_runtime.installation_pending(root)
-            if pending:
-                _component_state(name, 'stopped', 'NapCat 安装未完成，请手动继续', installed=False, installing=False)
-            else:
-                _component_state(name, 'stopped', '已取消本机 NapCat 安装', installing=False)
-        elif restoring:
+        if action in ('install', 'update', 'uninstall'):
+            detail = {'install': '已取消 SnowLuma 安装，可再次继续', 'update': '已取消 SnowLuma 修复',
+                      'uninstall': 'SnowLuma 卸载已中断，账号和配置已保留'}[action]
+            _component_state(name, 'stopped', detail, **snowluma_runtime.metadata(root), install_failed=False)
+        elif completed:
+            _component_state(name, 'stopped', completed + '，已取消后续启动')
+        elif action == 'restore':
             _component_state(name, 'stopped', '已取消恢复，当前程序和数据没有改动')
-        elif uninstalling:
-            _component_state(name, 'stopped', '已取消卸载，本机 NapCat 没有改动')
         else:
             _component_state(name, 'stopped', '准备已取消，再次启动会继续')
     except Exception as error:
-        log.write(('Host component failed: ' + type(error).__name__ + ': ' + str(error) + '\n').encode('utf-8'))
+        if log is not None:
+            with suppress(OSError):
+                log.write(('Host component failed: ' + type(error).__name__ + ': ' + str(error) + '\n').encode('utf-8'))
         if name not in _unsafe_stop:
-            failed_installation = installing or (updating and napcat_runtime.installation_pending(root))
-            installation = {'installed': False, 'installing': False, 'install_failed': True} if failed_installation else {}
-            detail = (str(error) if isinstance(error, (SpaceUnavailable, RestoreFailed, napcat_runtime.UninstallRefused))
-                      else '组件失败，请查看 ' + name + '.log')
+            installation = {}
+            if name == 'snowluma' and not completed:
+                installation = snowluma_runtime.metadata(root)
+                installation['install_failed'] = action in ('install', 'update') and not installation['installed']
+            if log is None:
+                detail = '无法打开组件日志 ' + name + '.log，请检查应用存储空间和日志目录'
+            elif isinstance(error, (RuntimeNetworkRequiredError, SpaceUnavailable, RestoreFailed, snowluma_runtime.SetupError)):
+                detail = str(error)
+            else:
+                detail = '组件失败，请查看 ' + _COMPONENT_LOGS[name]
             _component_state(name, 'error', detail, error=type(error).__name__, **installation)
         with _component_lock:
             if _revisions[name] == revision:
                 _desired.discard(name)
                 if (_intent_store is not None and _intent_store.values[name]['wanted'] is True
-                        and not (installing or updating or backing_up or restoring or uninstalling) and not _cleanup_blocked()):
+                        and not isinstance(error, RuntimeNetworkRequiredError)
+                        and action is None and not _cleanup_blocked()):
                     try:
                         _intent_store.commit({name: {'blocked': 'startup_failed'}})
                     except OSError:
                         _components[name]['intent_persistence_failed'] = True
     finally:
-        if not keep_log and name not in _unsafe_stop: log.close()
+        if log is not None and not keep_log and name not in _unsafe_stop:
+            with suppress(OSError):
+                log.close()
         with _component_lock:
-            _active_component, _active_cancel = None, None
+            _active_component, _active_cancel, _active_progress = None, None, None
         _publish_components(home)
 
 
-def _monitor_components(home):
+def _killed_hint(returncode):
+    """SIGKILL from outside (PRoot itself, or a guest process via the shell) usually means Android ended it."""
+    if returncode in (-signal.SIGKILL, 128 + signal.SIGKILL):
+        return '；被系统强制结束，可能是内存不足或 Android 12 起的子进程限制，见菜单“后台与电池设置”'
+    return ''
+
+
+def _monitor_components(home, *, publish_pending=False):
+    """Reap exited owners and return whether their status still needs publishing."""
     with _component_lock:
         records = [(name, _component_owner(record)) for name, record in _component_processes.items()]
     for name, owner in records:
@@ -1654,7 +1900,7 @@ def _monitor_components(home):
         failure = None
         returncode = process.poll()
         if returncode is not None:
-            failure = '官方进程已退出 (' + str(process.returncode) + ')'
+            failure = '官方进程已退出 (' + str(process.returncode) + ')' + _killed_hint(process.returncode)
         elif not record['ready'] and time.monotonic() > record['deadline']:
             failure = '组件启动超时，请查看对应日志'
         if failure:
@@ -1663,7 +1909,13 @@ def _monitor_components(home):
             with _component_lock:
                 unresolved = name in _unsafe_stop and _matches_component_owner(_component_processes.get(name), owner)
             if stopped or unresolved:
-                _publish_components(home)
+                publish_pending = True
+    if publish_pending:
+        try:
+            _publish_components(home)
+        except OSError:
+            return True
+    return False
 
 
 def run(home, native_dir, assets_json, source_zip_path, architecture, dns_servers_json='[]', components_json=None,
@@ -1690,9 +1942,8 @@ def run(home, native_dir, assets_json, source_zip_path, architecture, dns_server
 
 def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
                 dns_servers_json, components_json, initial_actions_json, boot_count, resume, owner_token):
-    global _home, _PHASE, _process, _timezone, _capabilities, _manager_ready, _rootfs_name, _resolved_paths
+    global _home, _PHASE, _process, _timezone, _capabilities, _manager_ready, _rootfs_name, _resolved_paths, _dns_root
     global _intent_store, _service_owner
-    import napcat_runtime
     if _unsafe_stop or _component_processes or _process is not None:
         raise RuntimeError('Previous component cleanup is unresolved; refusing another backend')
     boot_count = boot_count if type(boot_count) is int and boot_count >= 0 else None
@@ -1721,31 +1972,32 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
         requested = json.loads(components_json) if isinstance(components_json, str) else components_json
         requested = selection if requested is None else _component_list(requested)
         requested = set(requested).intersection(selection)
-        actions = json.loads(initial_actions_json) if isinstance(initial_actions_json, str) else initial_actions_json
-        if not isinstance(actions, list) or any(not isinstance(item, dict) or
-                (item.get('component'), item.get('action')) not in (('kira', 'backup'), ('kira', 'restore'), ('napcat', 'install'), ('napcat', 'update'), ('napcat', 'uninstall')) for item in actions):
-            raise ValueError('Invalid initial maintenance actions')
+        pending_actions = _initial_maintenance(initial_actions_json)
         guests = tuple(_verified_guests(home))
         installed = {'kira': any(_kira_installed(root) for root in guests),
-                     'napcat': any(napcat_runtime.has_installation_files(root) for root in guests)}
-        napcat_pending = not installed['napcat'] and any(napcat_runtime.installation_pending(root) for root in guests)
-        install_napcat = ('napcat' in selection and not installed['napcat']
-                          and any(item['action'] == 'install' for item in actions))
-        if install_napcat:
-            requested.add('napcat')
-        elif not installed['napcat']:
-            requested.discard('napcat')
+                     'snowluma': any(snowluma_runtime.metadata(root)['installed'] for root in guests)}
+        bridge_action = pending_actions.get('snowluma')
+        if not installed['snowluma'] or bridge_action == 'uninstall':
+            requested.discard('snowluma')
+        if bridge_action == 'install':
+            if not installed['snowluma'] and 'snowluma' in selection:
+                requested.add('snowluma')
+            else:
+                pending_actions.pop('snowluma')
+        elif bridge_action == 'update' and not installed['snowluma']:
+            pending_actions.pop('snowluma')
         with _component_lock:
             checkpoint(_cancel)
             intent.consume_pending_stop()
             blocked = set()
             if _manual_stop(home):
                 requested.clear()
-                install_napcat = False
             if resume:
                 blocked = {name for name in requested if intent.values[name]['wanted'] is not False
                            and intent.values[name]['blocked'] is not None}
                 requested = {name for name in requested - blocked if intent.values[name]['wanted'] is not False}
+            if 'snowluma' not in requested and pending_actions.get('snowluma') == 'install':
+                pending_actions.pop('snowluma')
             intent.commit({name: {'wanted': True, 'revision': intent.values[name]['revision'] + 1,
                                   'attempts': 0, 'blocked': None}
                            for name in requested if not resume or intent.values[name]['wanted'] is None})
@@ -1754,29 +2006,21 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
             _component_busy.clear()
             _desired.clear()
             _desired.update(requested)
-            _installs.clear()
-            if install_napcat: _installs.add('napcat')
-            _updates.clear()
-            _backups.clear()
-            _updates.update(item['component'] for item in actions if item['action'] == 'update' and installed['napcat'])
-            _backups.update(item['component'] for item in actions if item['action'] == 'backup')
-            _restores.clear()
-            _restores.update(item['component'] for item in actions if item['action'] == 'restore')
-            _uninstalls.clear()
-            _uninstalls.update(item['component'] for item in actions if item['action'] == 'uninstall')
+            _maintenance.clear()
+            _maintenance.update(pending_actions)
             _revisions.clear()
             _revisions.update({name: value['revision'] for name, value in intent.values.items()})
             _recovery_due.clear()
             _components.update({name: {'state': 'starting' if name in requested else 'stopped',
                 'detail': '正在准备共享环境' if name in requested else '组件已停止',
                 'version': None, 'pid': None, 'port': 5267 if name == 'kira' else 6099,
-                'log': name + '.log', 'error': None, 'selected': name in selection, 'installed': installed[name],
-                'installing': name == 'napcat' and install_napcat,
-                'install_failed': name == 'napcat' and napcat_pending and not install_napcat} for name in _COMPONENTS})
+                'log': _COMPONENT_LOGS[name], 'error': None, 'selected': name in selection, 'installed': installed[name],
+                'installing': _maintenance.get(name) == 'install',
+                'install_failed': False, **({'backend': 'snowluma'} if name == 'snowluma' else {})} for name in _COMPONENTS})
             for name in blocked:
                 _component_state(name, 'error', '自动恢复已暂停，请手动启动', error=intent.values[name]['blocked'])
             _rootfs_name = _resolved_paths = None
-            _manager_ready = bool(_desired or _updates or _backups or _restores or _uninstalls)
+            _manager_ready = bool(_desired or _maintenance)
         if not _manager_ready:
             _publish_components(home)
             return
@@ -1792,23 +2036,21 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
         environment = _stage_native(native_dir, runtime, hashes)
         _PHASE = 'rootfs'
         root = _prepare_rootfs(runtime, artifact, home)
-        # An uninstall interrupted after its commit point is finished before anything reads NapCat.
-        napcat_runtime.recover_uninstall(root, home)
         # No guest process exists yet, so nothing the retention rules remove can be in use.
         _apply_retention(home, root)
         _rootfs_name = root.relative_to(home).as_posix()
         _resolved_paths = RuntimePaths(home, root).status_paths()
-        napcat_pending = napcat_runtime.installation_pending(root)
-        metadata = napcat_runtime.metadata(root) if napcat_runtime.has_installation_files(root) else {'installed': False}
+        metadata = snowluma_runtime.metadata(root)
         with _component_lock:
             _components['kira']['installed'] = _kira_installed(root)
-            _components['napcat'].update(installed=metadata['installed'], version=metadata.get('version'),
+            _components['snowluma'].update(installed=metadata['installed'], version=metadata.get('version'),
                                          qq_version=metadata.get('qq_version'))
-            if not metadata['installed'] and 'napcat' not in _installs:
-                _desired.discard('napcat')
-                _updates.discard('napcat')
-                _component_state('napcat', 'stopped', '尚未安装本机 NapCat', install_failed=napcat_pending)
-            if not (_desired or _updates or _backups or _restores or _uninstalls):
+            if not metadata['installed'] and _maintenance.get('snowluma') != 'install':
+                _desired.discard('snowluma')
+                if _maintenance.get('snowluma') == 'update':
+                    _maintenance.pop('snowluma')
+                _component_state('snowluma', 'stopped', '尚未安装本机 SnowLuma', install_failed=False)
+            if not (_desired or _maintenance):
                 _manager_ready = False
         if not _manager_ready:
             _publish_components(home)
@@ -1822,28 +2064,32 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
         except Exception as error:
             checkpoint(_cancel)
             _node_unavailable(home, error)
-        _PHASE = 'source_code'
-        code = _stage_source(source_zip_path, root, home, manifest)
         _PHASE = 'guest_configuration'
         dns = json.loads(dns_servers_json) if isinstance(dns_servers_json, str) else dns_servers_json
         if not isinstance(dns, list): raise ValueError('DNS configuration must be a list')
-        _configure_guest(root, dns, network_required=bool(_desired or _updates) and _bootstrap_requires_network(root, code))
+        # The data directory is a shared PRoot bind, even before the first Kira start.
+        RuntimePaths(home, root).data.mkdir(parents=True, exist_ok=True)
+        _configure_guest(root, dns, network_required=False)
+        with _component_lock:
+            _dns_root = root
+
+        def prepare_kira():
+            global _PHASE
+            _PHASE = 'source_code'
+            code = _stage_source(source_zip_path, root, home, manifest)
+            if not _cached_guest_dns(root) and _bootstrap_requires_network(root, code):
+                raise RuntimeNetworkRequiredError(_KIRA_NETWORK_MESSAGE)
+            return code
+
         def watch():
-            next_log_check = time.monotonic() + 300
+            publish_pending = False
             while not monitor_stop.wait(0.25):
                 _observe_panels(home, boot_count)
-                _monitor_components(home)
-                if time.monotonic() >= next_log_check:
-                    next_log_check = time.monotonic() + 300
-                    # Running components keep their logs open; trim them in place once they pass the limit.
-                    for log_name in ('kira.log', 'napcat.log', 'linux-bootstrap.log'):
-                        try:
-                            retention.truncate_log(runtime / log_name)
-                        except OSError:
-                            pass
+                publish_pending = _monitor_components(home, publish_pending=publish_pending)
         monitor = threading.Thread(target=watch, name='kira-component-monitor', daemon=True)
         monitor.start()
         cache_checked = False
+        next_log_check = time.monotonic() + 300
         while not _cancel.is_set():
             with _component_lock:
                 cache_ready = _component_processes.get('kira', {}).get('ready') is True
@@ -1853,8 +2099,7 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
                 pending = [name for name in _COMPONENTS
                     if name not in _component_processes and name not in _component_busy and name not in waiting
                     and not _unsafe_stop and not _cleanup_blocked()
-                    and (name in _desired or name in _updates or name in _backups or name in _restores
-                         or name in _uninstalls)]
+                    and (name in _desired or name in _maintenance)]
                 if not pending and not _component_processes and not _component_busy and not waiting:
                     _manager_ready = False
                     break
@@ -1874,14 +2119,23 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
                     except OSError:
                         pass
             if pending:
-                _start_component(pending[0], native_dir, root, home, environment, code, node_prepared=node_prepared)
+                _start_component(pending[0], native_dir, root, home, environment, prepare_kira, node_prepared=node_prepared)
+            elif now >= next_log_check:
+                # This worker owns install log rotation. Keep copies out of the
+                # panel/exit monitor and away from an active installer reader.
+                for log_name in (*_COMPONENT_LOGS.values(), 'linux-bootstrap.log'):
+                    if _cancel.is_set():
+                        break
+                    with suppress(OSError):
+                        retention.truncate_log(runtime / log_name, _cancel)
+                next_log_check = time.monotonic() + 300
             else:
                 _cancel.wait(0.25)
-        for name in ('napcat', 'kira'):
+        for name in ('snowluma', 'kira'):
             if name in _component_processes: _stop_component(name)
         _publish_components(home)
     except InstallationCancelled:
-        for name in ('napcat', 'kira'):
+        for name in ('snowluma', 'kira'):
             if name in _components: _stop_component(name)
         state(home, 'stopped', 'Linux 环境准备或核心启动已取消；可再次启动继续', stage='cancelled')
     except Exception as error:
@@ -1905,6 +2159,7 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
             time.sleep(0.05)
         with _component_lock:
             _manager_ready = False
+            _dns_root = None
             for name, (_, _, result) in list(_panel_jobs.items()):
                 if result.done():
                     _panel_jobs.pop(name)
@@ -1913,6 +2168,32 @@ def _run_locked(home, native_dir, assets_json, source_zip_path, architecture,
             current = _read_json(runtime / 'status.json', {})
             current.update(manager_ready=False, components=_component_snapshot())
             _atomic_json(runtime / 'status.json', current)
+
+
+def refresh_dns(dns_servers_json, owner_token=None):
+    """Point the running guest at the DNS servers of Android's new default network.
+
+    Called by the service whenever the default network's link properties change.
+    An empty list (no network yet) keeps the previous servers. Returns
+    'updated', 'unchanged', 'not_ready' (this run has not written its first
+    resolv.conf yet; the caller retries) or 'ignored' (another owner, or no
+    usable address).
+    """
+    dns = json.loads(dns_servers_json) if isinstance(dns_servers_json, str) else dns_servers_json
+    if not isinstance(dns, list):
+        raise ValueError('DNS configuration must be a list')
+    addresses = _dns_addresses(dns)
+    with _component_lock:
+        if owner_token != _service_owner or not addresses:
+            return 'ignored'
+        if _dns_root is None:
+            return 'not_ready'
+        root = _dns_root
+        if _cached_guest_dns(root)[:_MAX_NAMESERVERS] == addresses:
+            return 'unchanged'
+        # Under the lock, so a run that is ending cannot have its guest rewritten afterwards.
+        _write_resolv_conf(root, addresses)
+    return 'updated'
 
 
 def recover_cleanup(home, native_dir, package, retry=False, owner_token=None):
@@ -1960,6 +2241,8 @@ def recover_cleanup(home, native_dir, package, retry=False, owner_token=None):
             if not isinstance(current, dict) or not isinstance(current.get('components', {}), dict):
                 raise CleanupUnconfirmed('运行状态记录无法解析，请保留日志后检查')
             components = current.setdefault('components', {})
+            # The idle-only process check above covers owners from older builds too.
+            components.pop('napcat', None)
             for name in _COMPONENTS:
                 component = components.setdefault(name, {})
                 if not isinstance(component, dict):
@@ -1990,11 +2273,7 @@ def recover_cleanup(home, native_dir, package, retry=False, owner_token=None):
             _components.clear()
             _components.update(components)
             _desired.clear()
-            _installs.clear()
-            _updates.clear()
-            _backups.clear()
-            _restores.clear()
-            _uninstalls.clear()
+            _maintenance.clear()
             _recovery_due.clear()
             _manager_ready = False
         result = {'released': True, 'detail': '已核验所属进程退出，可手动启动'}
@@ -2013,8 +2292,7 @@ def recover_cleanup(home, native_dir, package, retry=False, owner_token=None):
 
 
 def stop(explicit=True, owner_token=None):
-    """Call from a non-UI Android worker; preserve guest cleanup before tracer exit."""
-    global _process
+    """Cancel setup and stop registered components on a non-UI Android worker."""
     with _component_lock:
         if owner_token != _service_owner:
             return False
@@ -2030,20 +2308,17 @@ def stop(explicit=True, owner_token=None):
         if not _stop_lock.acquire(blocking=False):
             return True
     try:
-        for name in ('napcat', 'kira'):
+        # The serial worker owns unregistered commands until cleanup or registration.
+        # Never race its _command finally block or _start_component handoff.
+        for name in ('snowluma', 'kira'):
             if name in _components: _stop_component(name)
-        with _process_lock:
-            process, home, run_id = _process, _home, _run_id
-        if process is not None and home is not None:
-            _cleanup_owned(process, home, run_id, None)
-            _unsafe_stop.pop('environment', None)
     finally:
         _stop_lock.release()
     return True
 
 # Base migration (plan R2B). Only an explicit user request reaches these entry points; startup
 # never migrates on its own and still stops with base_change_requires_migration.
-MIGRATION_CONFIRMATION = 'move-installed-kiraai-and-napcat'
+MIGRATION_CONFIRMATION = 'move-installed-kiraai-and-snowluma'
 ROLLBACK_CONFIRMATION = 'return-to-previous-base'
 
 
@@ -2110,27 +2385,27 @@ class _MigrationLease:
             self._committed = True
 
 
-def _migration_hooks(home, native_dir, hashes, dns, log):
+def _migration_hooks(home, native_dir, hashes, dns, log, manifest, architecture):
     """Install packages and rebuild the venv inside a staged base, then prove its interpreter."""
-    import napcat_runtime
 
     def execute(paths, argv, timeout=1800):
         environment = _stage_native(native_dir, paths.state, hashes)
         _command(native_dir, paths.root, paths.home, environment, argv, log, timeout=timeout)
 
-    def prepare_target(paths, cancel, napcat_present):
+    def prepare_target(paths, cancel, snowluma_present):
         _configure_guest(paths.root, dns, network_required=True)
         environment = _stage_native(native_dir, paths.state, hashes)
         code = paths.from_guest(KIRA_PROGRAM)
         # System packages, a new venv and the official requirements, exactly as a first start does.
         _bootstrap(native_dir, paths.root, paths.home, environment, code, log, node_prepared=False)
-        if napcat_present:
-            attempt = paths.state / 'napcat' / 'attempts' / uuid.uuid4().hex
-            attempt.mkdir(parents=True)
+        if snowluma_present:
+            artifact, metadata = _node_manifest(manifest, architecture)
+            _prepare_node(paths.state, paths.root, artifact, metadata, paths.home)
+
             def command(argv, stream, timeout=1800):
                 return _command(native_dir, paths.root, paths.home, environment, argv, stream, timeout=timeout)
-            napcat_runtime._dependencies(paths.root, paths.state / 'napcat', attempt, command, log, cancel,
-                                         lambda *args, **kwargs: None)
+
+            snowluma_runtime.ensure(paths.root, paths.home, command, log, cancel, lambda *args, **kwargs: None)
 
     def verify_guest(paths, cancel):
         python = KIRA_VENV + '/bin/python'
@@ -2163,7 +2438,7 @@ def migrate_base(home, native_dir, assets_json, architecture, dns_servers_json, 
                           ensure_ascii=False)
     lease = _MigrationLease(home)
     with (RuntimePaths(home).state / 'migration.log').open('ab', buffering=0) as log:
-        prepare_target, verify_guest = _migration_hooks(home, native_dir, hashes, dns, log)
+        prepare_target, verify_guest = _migration_hooks(home, native_dir, hashes, dns, log, manifest, architecture)
         try:
             target = base_migration.migrate(home, artifact, archive, _operation_cancel, exclusive_owner=lease,
                                             prepare_target=prepare_target, verify_guest=verify_guest,
@@ -2189,5 +2464,5 @@ def rollback_base(home, confirmation):
     except base_migration.MigrationRefused as error:
         return json.dumps({'rolled_back': False, 'detail': str(error)}, ensure_ascii=False)
     return json.dumps({'rolled_back': True, 'root': root.relative_to(home).as_posix(),
-                       'detail': '已回到迁移前的基础环境，迁移后的 NapCat 与 QQ 数据已带回'}, ensure_ascii=False)
+                       'detail': '已回到迁移前的基础环境，SnowLuma 配置和 QQ 登录数据仍使用原目录'}, ensure_ascii=False)
 

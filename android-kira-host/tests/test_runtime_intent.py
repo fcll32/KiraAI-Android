@@ -29,21 +29,30 @@ class RuntimeIntentTests(unittest.TestCase):
         self.path = self.files / 'runtime-intent.json'
         self.root = self.home / 'guest'
         self.root.mkdir()
-        (self.files / 'components.json').write_text('["kira","napcat"]', encoding='utf-8')
+        (self.files / 'components.json').write_text('["kira","snowluma"]', encoding='utf-8')
 
     def intent(self):
         return RuntimeIntent(self.path)
 
+    def test_read_old_intent_preserves_manual_stop_and_cleanup_block(self):
+        values = self.intent().values
+        values['napcat'] = dict(values.pop('snowluma'), wanted=False, revision=9, blocked='cleanup_unconfirmed')
+        self.path.write_text(json.dumps({'schema': 1, 'components': values}))
+        intent = self.intent()
+        self.assertEqual(intent.values['snowluma'], values['napcat'])
+        intent.commit({'kira': {'wanted': True}})
+        self.assertEqual(set(json.loads(self.path.read_text())['components']), {'kira', 'snowluma'})
+
     def active(self):
         runtime = self.runtime
         runtime._intent_store = self.intent()
-        runtime._intent_store.commit({name: {'wanted': True, 'revision': 1} for name in ('kira', 'napcat')})
+        runtime._intent_store.commit({name: {'wanted': True, 'revision': 1} for name in ('kira', 'snowluma')})
         runtime._home = self.home
         runtime._manager_ready = True
         runtime._service_owner = 'current-service'
-        runtime._revisions.update(kira=1, napcat=1)
-        runtime._desired.update(('kira', 'napcat'))
-        for name in ('kira', 'napcat'):
+        runtime._revisions.update(kira=1, snowluma=1)
+        runtime._desired.update(('kira', 'snowluma'))
+        for name in ('kira', 'snowluma'):
             runtime._components[name] = dict(state='ready', selected=True, installed=True)
 
     def owner(self, name, *, code=None, ready=True, since=100, deadline=240):
@@ -84,24 +93,24 @@ class RuntimeIntentTests(unittest.TestCase):
         self.active()
         kira = self.owner('kira')
         for now, delay, attempts in ((100, 1, 1), (102, 4, 2), (107, None, 2)):
-            napcat = self.owner('napcat', code=7, since=now)
+            snowluma = self.owner('snowluma', code=7, since=now)
             terminate = self.observe(now)
-            terminate.assert_called_once_with(napcat['process'], self.home, napcat['run_id'])
+            terminate.assert_called_once_with(snowluma['process'], self.home, snowluma['run_id'])
             self.assertIs(runtime._component_processes['kira'], kira)
             self.assertEqual(runtime._components['kira']['state'], 'ready')
-            self.assertEqual(self.intent().values['napcat']['attempts'], attempts)
+            self.assertEqual(self.intent().values['snowluma']['attempts'], attempts)
             if delay is None:
-                self.assertNotIn('napcat', runtime._desired)
-                self.assertEqual(self.intent().values['napcat']['blocked'], 'retries_exhausted')
+                self.assertNotIn('snowluma', runtime._desired)
+                self.assertEqual(self.intent().values['snowluma']['blocked'], 'retries_exhausted')
             else:
-                self.assertEqual(runtime._recovery_due.pop('napcat'), (1, now + delay))
-                self.assertIn('napcat', runtime._desired)
+                self.assertEqual(runtime._recovery_due.pop('snowluma'), (1, now + delay))
+                self.assertIn('snowluma', runtime._desired)
 
     def test_run_loop_recovers_real_outer_process_twice(self):
         runtime = self.runtime
         processes = []
 
-        def spawn(*args):
+        def spawn(*args, **kwargs):
             run_id = 'synthetic-' + str(len(processes))
             script = ('from pathlib import Path\nimport sys, time\n'
                       'gate = Path(sys.argv[1])\nend = time.monotonic() + 5\n'
@@ -148,30 +157,30 @@ class RuntimeIntentTests(unittest.TestCase):
         self.observe().assert_not_called()
         self.assertIs(runtime._component_processes['kira'], kira)
         kira['process'].poll.return_value = kira['process'].returncode = 0
-        self.owner('napcat', ready=False, deadline=50)
+        self.owner('snowluma', ready=False, deadline=50)
         self.observe()
         self.assertFalse(runtime._recovery_due)
         stored = self.intent().values
         self.assertEqual(stored['kira']['blocked'], 'outer_exit')
-        self.assertEqual(stored['napcat']['blocked'], 'startup_failed')
+        self.assertEqual(stored['snowluma']['blocked'], 'startup_failed')
 
     def test_explicit_stop_removes_scheduled_retry_and_keeps_selection(self):
         runtime = self.runtime
         self.active()
-        self.owner('napcat', code=9)
+        self.owner('snowluma', code=9)
         self.observe()
         with patch.object(runtime, '_spawn') as spawn, patch.object(runtime.time, 'monotonic', return_value=100):
-            runtime._start_component('napcat', '/fixture/native', self.root, self.home, {}, self.root, node_prepared=False)
+            runtime._start_component('snowluma', '/fixture/native', self.root, self.home, {}, lambda: self.root, node_prepared=False)
         spawn.assert_not_called()
-        self.assertTrue(runtime.control('napcat', 'stop', 'current-service'))
+        self.assertTrue(runtime.control('snowluma', 'stop', 'current-service'))
         self.assertFalse(runtime._recovery_due)
         with patch.object(runtime, '_spawn') as spawn:
-            runtime._start_component('napcat', '/fixture/native', self.root, self.home, {}, self.root, node_prepared=False)
+            runtime._start_component('snowluma', '/fixture/native', self.root, self.home, {}, lambda: self.root, node_prepared=False)
         spawn.assert_not_called()
         stored = self.intent().values
-        self.assertFalse(stored['napcat']['wanted'])
+        self.assertFalse(stored['snowluma']['wanted'])
         self.assertTrue(stored['kira']['wanted'])
-        self.assertEqual(runtime._read_component_selection(self.home), ['kira', 'napcat'])
+        self.assertEqual(runtime._read_component_selection(self.home), ['kira', 'snowluma'])
 
     def test_resume_filters_persisted_stop_latch_and_global_stop_marker(self):
         runtime = self.runtime
@@ -221,7 +230,7 @@ class RuntimeIntentTests(unittest.TestCase):
 
     def test_pre_bridge_stop_is_applied_before_later_single_component_start(self):
         runtime = self.runtime
-        self.intent().commit({name: {'wanted': True, 'revision': 1} for name in ('kira', 'napcat')})
+        self.intent().commit({name: {'wanted': True, 'revision': 1} for name in ('kira', 'snowluma')})
         pending = self.files / 'manual-stop-pending'
         pending.write_bytes(b'1')
 
@@ -234,10 +243,10 @@ class RuntimeIntentTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0], 'kira')
         self.assertFalse(pending.exists())
         self.assertTrue(self.intent().values['kira']['wanted'])
-        self.assertFalse(self.intent().values['napcat']['wanted'])
+        self.assertFalse(self.intent().values['snowluma']['wanted'])
 
     def test_pending_stop_retries_failed_intent_commit_and_preserves_new_marker(self):
-        self.intent().commit({'kira': {'wanted': True}, 'napcat': {'wanted': True, 'blocked': 'cleanup_unconfirmed'}})
+        self.intent().commit({'kira': {'wanted': True}, 'snowluma': {'wanted': True, 'blocked': 'cleanup_unconfirmed'}})
         pending = self.files / 'manual-stop-pending'
         applying = self.files / 'manual-stop-applying'
         pending.write_bytes(b'1')
@@ -264,17 +273,17 @@ class RuntimeIntentTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         stored = self.intent().values
         self.assertFalse(stored['kira']['wanted'])
-        self.assertFalse(stored['napcat']['wanted'])
-        self.assertEqual(stored['napcat']['blocked'], 'cleanup_unconfirmed')
+        self.assertFalse(stored['snowluma']['wanted'])
+        self.assertEqual(stored['snowluma']['blocked'], 'cleanup_unconfirmed')
 
     def test_unconfirmed_cleanup_latches_even_after_status_is_lost(self):
         runtime = self.runtime
         self.active()
-        self.owner('napcat', code=7)
+        self.owner('snowluma', code=7)
         with patch.object(runtime, '_terminate_owned', side_effect=RuntimeError('fixture cleanup failure')):
             runtime._monitor_components(self.home)
         self.assertFalse(runtime._recovery_due)
-        self.assertEqual(self.intent().values['napcat']['blocked'], 'cleanup_unconfirmed')
+        self.assertEqual(self.intent().values['snowluma']['blocked'], 'cleanup_unconfirmed')
         runtime._component_processes.clear()
         runtime._unsafe_stop.clear()
         (self.files / 'status.json').unlink(missing_ok=True)
@@ -296,14 +305,14 @@ class RuntimeIntentTests(unittest.TestCase):
     def test_write_failure_refuses_recovery_and_retains_intent_file(self):
         runtime = self.runtime
         self.active()
-        self.owner('napcat', code=7)
+        self.owner('snowluma', code=7)
         before = self.path.read_bytes()
         with patch.object(runtime._intent_store, 'commit', side_effect=OSError('fixture write failure')):
             self.observe()
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertNotIn('napcat', runtime._desired)
-        self.assertNotIn('napcat', runtime._recovery_due)
-        self.assertEqual(runtime._components['napcat']['error'], 'IntentWriteError')
+        self.assertNotIn('snowluma', runtime._desired)
+        self.assertNotIn('snowluma', runtime._recovery_due)
+        self.assertEqual(runtime._components['snowluma']['error'], 'IntentWriteError')
 
     def test_admitted_stop_blocks_next_owner_until_cleanup_returns(self):
         runtime = self.runtime

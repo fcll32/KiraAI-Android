@@ -103,6 +103,16 @@ class CleanupCommitTests(unittest.TestCase):
     def recover(self):
         return json.loads(self.runtime.recover_cleanup(self.home, '/fixture/native', 'top.kira.test', False, 'fixture-owner'))
 
+    def test_old_unsafe_owner_is_removed_only_after_process_verification(self):
+        path = self.state / 'status.json'
+        path.write_text(json.dumps({'components': {'napcat': {'unsafe_stop': True}}}))
+        with patch.object(self.runtime, 'verify_stopped', side_effect=recovery.CleanupUnconfirmed('unknown')):
+            self.assertFalse(self.recover()['released'])
+        self.assertTrue(json.loads(path.read_text())['components']['napcat']['unsafe_stop'])
+        with patch.object(self.runtime, 'verify_stopped'):
+            self.assertTrue(self.recover()['released'])
+        self.assertEqual(set(json.loads(path.read_text())['components']), {'kira', 'snowluma'})
+
     def test_verified_unlock_persists_stopped_state_and_releases_ownership(self):
         with patch.object(self.runtime, 'verify_stopped'):
             result = self.recover()

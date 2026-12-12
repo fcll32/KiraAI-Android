@@ -1,5 +1,6 @@
 """First defaults are immutable history, never a mirror of edited credentials."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -8,7 +9,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
 import host_runtime
-import napcat_runtime
 from initial_tokens import remember_initial_token
 
 
@@ -45,33 +45,36 @@ class InitialTokenTests(unittest.TestCase):
         self.assertNotIn('token', record)
         self.assertEqual(json.loads(config.read_text())['access_token'], 'existing-edited-fixture')
 
-    def test_napcat_fresh_default_history_survives_later_manual_changes(self):
-        root = self.home / 'guest'
-        root.mkdir()
-        napcat_runtime.configure_local(root, initial_home=self.home, record_initial=True)
-        path = napcat_runtime.token_path(root)
-        first = json.loads(path.read_text())['token']
-        original = self.history('napcat').read_bytes()
-        value = json.loads(path.read_text())
-        value['token'] = 'changed-napcat-fixture'
-        path.write_text(json.dumps(value))
-        napcat_runtime.configure_local(root, initial_home=self.home, record_initial=False)
-        self.assertEqual(json.loads(original)['token'], first)
-        self.assertEqual(self.history('napcat').read_bytes(), original)
-        self.assertEqual(json.loads(path.read_text())['token'], 'changed-napcat-fixture')
+    def test_bridge_history_is_separate_from_legacy_credentials(self):
+        import snowluma_runtime
+        self.history('napcat').parent.mkdir(exist_ok=True)
+        self.history('napcat').write_bytes(b'old')
+        snowluma_runtime.prepare_launch(self.home)
+        self.assertEqual(self.history('napcat').read_bytes(), b'old')
+        self.assertEqual(json.loads(self.history('snowluma').read_text())['token'],
+                         (self.home / 'linux-runtime/snowluma/bootstrap-password').read_text().strip())
 
     def test_unknown_history_and_corrupt_history_are_never_repaired_from_current(self):
         remember_initial_token(self.home, 'kira')
         original = self.history('kira').read_bytes()
         self.assertFalse(remember_initial_token(self.home, 'kira', 'edited-fixture'))
         self.assertEqual(self.history('kira').read_bytes(), original)
-        self.history('napcat').write_bytes(b'{incomplete')
-        self.assertFalse(remember_initial_token(self.home, 'napcat', 'edited-fixture'))
-        self.assertEqual(self.history('napcat').read_bytes(), b'{incomplete')
+        self.history('snowluma').write_bytes(b'{incomplete')
+        self.assertFalse(remember_initial_token(self.home, 'snowluma', 'edited-fixture'))
+        self.assertEqual(self.history('snowluma').read_bytes(), b'{incomplete')
 
     def test_snapshot_write_failure_does_not_rotate_or_block_the_component(self):
-        with patch('initial_tokens.os.open', side_effect=PermissionError('fixture')):
+        original = os.open
+
+        def fail_history(path, *args, **kwargs):
+            if Path(path) == self.history('kira'):
+                raise PermissionError('fixture')
+            return original(path, *args, **kwargs)
+
+        # Failure is limited to the write-once history, not unrelated atomic config writes.
+        with patch('initial_tokens.os.open', side_effect=fail_history) as opened:
             host_runtime._configure_webui(self.home)
+        self.assertTrue(any(call.args[0] == self.history('kira') for call in opened.call_args_list))
         self.assertTrue((self.home / 'kira-core/webui.json').is_file())
         self.assertFalse(self.history('kira').exists())
 

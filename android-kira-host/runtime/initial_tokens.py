@@ -10,7 +10,7 @@ from runtime_paths import RuntimePaths
 
 
 def remember_initial_token(home, component, token=None):
-    if component not in ('kira', 'napcat'):
+    if component not in ('kira', 'snowluma', 'qq-screen'):
         raise ValueError('Unknown panel component')
     valid = isinstance(token, str) and bool(token.strip()) and len(token) <= 4096
     value = {'version': 1, 'state': 'recorded' if valid else 'unavailable',

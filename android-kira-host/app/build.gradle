@@ -13,8 +13,8 @@ android {
         applicationId 'top.kira.pythonprobe'
         minSdk 28
         targetSdk 35
-        versionCode 22
-        versionName '1.0.1'
+        versionCode 23
+        versionName '1.0.2'
         ndk { abiFilters.addAll(hostAbis) }
         buildConfigField 'String', 'APK_UPDATE_MANIFEST', '"https://raw.githubusercontent.com/fcll32/KiraAI-Android/main/android-host-update.json"'
         buildConfigField 'String', 'APK_UPDATE_MIRROR', '"https://gh-proxy.org/"'

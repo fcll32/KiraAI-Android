@@ -170,12 +170,18 @@ final class RuntimeAssets {
     }
 
     static String dns(Context context) {
-        JSONArray result = new JSONArray();
         try {
             ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-            LinkProperties properties = manager.getLinkProperties(manager.getActiveNetwork());
-            if (properties != null) for (InetAddress address : properties.getDnsServers()) result.put(address.getHostAddress());
-        } catch (RuntimeException ignored) { }
+            return dns(manager.getLinkProperties(manager.getActiveNetwork()));
+        } catch (RuntimeException ignored) {
+            return "[]";
+        }
+    }
+
+    /** DNS 服务器地址的 JSON 数组；宿主启动时和默认网络变化时都用它。 */
+    static String dns(LinkProperties properties) {
+        JSONArray result = new JSONArray();
+        if (properties != null) for (InetAddress address : properties.getDnsServers()) result.put(address.getHostAddress());
         return result.toString();
     }
 }

@@ -18,10 +18,11 @@
   var finished = false;
 
   var ROSE = [184, 68, 132], LILAC = [118, 82, 163], PEACH = [236, 123, 141];
+  // 开场保留正式版心电图和星座色。后续两段搭建按光标角色区分颜色。
   var AGENTS = [
-    { name: '心智', color: '#b84484', role: 'layout' },
-    { name: '语言', color: '#7652a3', role: 'type' },
-    { name: '感知', color: '#e0697f', role: 'media' }
+    { name: '心智', color: '#704acc', role: 'layout' },
+    { name: '语言', color: '#37b6e5', role: 'type' },
+    { name: '感知', color: '#ff8069', role: 'media' }
   ];
 
   function call(method) {

@@ -1,7 +1,9 @@
 """Package original official Kira and checksum-bound Linux host artifacts."""
 import hashlib
+import io
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -10,10 +12,9 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 RUNTIME = ROOT / '.runtime/android-linux-runtime'
-OFFICIAL = ROOT / '.runtime/official-kira/v3.1.2'
+SEED_CONFIG = HERE / 'official-seed.json'
+OFFICIAL_ROOT = ROOT / '.runtime/official-kira'
 OUTPUT = HERE / 'build/runtime'
-COMMIT = '89013745ba3281bdc248e704bbcb619417cf4f57'
-DIST_SHA = 'eba1639b7e7c7ca8089b8e3beb51be93c555cb42f19d6e51e40f9f9676affe09'
 ABIS = {'arm64-v8a': ('arm64v8', 183), 'x86_64': ('amd64', 62)}
 NATIVE = {'libproot.so', 'libprootloader.so', 'libtalloc.so', 'libandroid-shmem.so'}
 
@@ -39,14 +40,33 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
 
-def original_seed():
-    actual = subprocess.check_output(['git', '-C', str(OFFICIAL), 'rev-parse', 'HEAD'], text=True).strip()
-    if actual != COMMIT:
+def release_pin():
+    config = json.loads(SEED_CONFIG.read_text(encoding='utf-8'))
+    version, commit, frontend_spec = config['version'], config['commit'], config['frontend']
+    if (not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+(?:[-+][0-9A-Za-z.-]+)?', version)
+            or not re.fullmatch('[0-9a-f]{40}', commit)
+            or not re.fullmatch('[0-9a-f]{64}', frontend_spec['sha256'])
+            or type(frontend_spec['size']) is not int or frontend_spec['size'] <= 0):
+        raise ValueError('Invalid official-seed.json release pin')
+    return config
+
+
+def verified_bytes(path, spec):
+    # Package the very bytes we checked, even if a download replaces the file later.
+    data = path.read_bytes()
+    if len(data) != spec['size'] or hashlib.sha256(data).hexdigest() != spec['sha256']:
+        raise ValueError('Artifact integrity mismatch: ' + path.name)
+    return data
+
+
+def official_sources(version, commit):
+    official = OFFICIAL_ROOT / version
+    actual = subprocess.check_output(['git', '-C', str(official), 'rev-parse', 'HEAD'], text=True).strip()
+    if actual != commit:
         raise ValueError('Official seed repository is not at the reviewed release commit')
-    OUTPUT.mkdir(parents=True, exist_ok=True)
     # Read Git blobs directly. Git archive can apply the Windows checkout's
     # autocrlf settings, which would change bytes in the upstream release.
-    tree = subprocess.check_output(['git', '-C', str(OFFICIAL), 'ls-tree', '-rz', COMMIT])
+    tree = subprocess.check_output(['git', '-C', str(official), 'ls-tree', '-rz', commit])
     objects = []
     for record in tree.split(b'\0'):
         if not record:
@@ -56,7 +76,7 @@ def original_seed():
         if kind != b'blob' or mode not in (b'100644', b'100755'):
             raise ValueError('Official seed contains an unsupported Git object')
         objects.append((mode, oid, path.decode('utf-8')))
-    batch = subprocess.run(['git', '-C', str(OFFICIAL), 'cat-file', '--batch'],
+    batch = subprocess.run(['git', '-C', str(official), 'cat-file', '--batch'],
                            input=b''.join(oid + b'\n' for _, oid, _ in objects),
                            stdout=subprocess.PIPE, check=True).stdout
     position = 0
@@ -73,20 +93,24 @@ def original_seed():
             raise ValueError('Official Git blob digest mismatch')
         original_files.append((path, int(mode, 8), data))
         position = end + size + 2
-    pip = json.loads((RUNTIME / 'artifacts/pip-progress-manifest.json').read_text(encoding='utf-8'))
-    wheel = RUNTIME / 'artifacts/pip' / pip['filename']
-    if sha(wheel) != pip['sha256'] or wheel.stat().st_size != pip['size']:
-        raise ValueError('Pip wheel integrity mismatch')
-    dist = ROOT / '.runtime/official-kira/artifacts/dist-v3.1.2.zip'
-    if sha(dist) != DIST_SHA or dist.stat().st_size != 2232346:
-        raise ValueError('Official frontend release integrity mismatch')
-    with zipfile.ZipFile(dist) as frontend:
-        icon_name = 'dist/icon.png' if 'dist/icon.png' in frontend.namelist() else 'icon.png'
-        icon = OUTPUT / 'res/drawable/kira_icon.png'
-        icon.parent.mkdir(parents=True, exist_ok=True)
-        icon.write_bytes(frontend.read(icon_name))
+    defaults = next((data for name, _, data in original_files if name == 'core/config/default.py'), b'')
+    declared = re.search(rb'''(?m)^VERSION\s*=\s*["']([^"']+)["']''', defaults)
+    if not declared or declared[1].decode() != version:
+        raise ValueError('Official source version differs from release pin')
+    return original_files
+
+
+def frontend_icon(dist, version):
+    with zipfile.ZipFile(io.BytesIO(dist)) as frontend:
+        prefix = 'dist/' if 'dist/icon.png' in frontend.namelist() else ''
+        marker = prefix + '.version'
+        if marker not in frontend.namelist() or frontend.read(marker).decode().strip() != version:
+            raise ValueError('Official frontend version differs from release pin')
+        return frontend.read(prefix + 'icon.png')
+
+
+def write_seed(seed, original_files, artifacts):
     source_manifest = []
-    seed = OUTPUT / 'assets/official-kira-seed.zip'
     seed.parent.mkdir(parents=True, exist_ok=True)
     temporary = seed.with_suffix('.part')
     with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as dst:
@@ -98,18 +122,35 @@ def original_seed():
             entry.compress_type = zipfile.ZIP_DEFLATED
             dst.writestr(entry, data)
             source_manifest.append({'path': name, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)})
-        for name, path in [('wheels/' + pip['filename'], wheel), ('dist.zip', dist)]:
+        for name, data in artifacts:
             entry = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
             entry.compress_type = zipfile.ZIP_STORED
             entry.external_attr = 0o100644 << 16
-            dst.writestr(entry, path.read_bytes())
+            dst.writestr(entry, data)
     temporary.replace(seed)
-    write_json(OUTPUT / 'official-source-integrity.json', {'commit': COMMIT, 'version': 'v3.1.2', 'files': source_manifest})
-    return ({'version': 'v3.1.2', 'initial_commit': COMMIT,
-             'remote_url': 'https://github.com/KiraAI-Dev/KiraAI',
+    return source_manifest
+
+
+def original_seed():
+    pin = release_pin()
+    version, commit, frontend_spec = pin['version'], pin['commit'], pin['frontend']
+    dist = verified_bytes(OFFICIAL_ROOT / 'artifacts' / f'dist-{version}.zip', frontend_spec)
+    icon_bytes = frontend_icon(dist, version)
+    pip = json.loads((RUNTIME / 'artifacts/pip-progress-manifest.json').read_text(encoding='utf-8'))
+    wheel = verified_bytes(RUNTIME / 'artifacts/pip' / pip['filename'], pip)
+    sources = official_sources(version, commit)
+
+    seed = OUTPUT / 'assets/official-kira-seed.zip'
+    source_manifest = write_seed(seed, sources, [('wheels/' + pip['filename'], wheel), ('dist.zip', dist)])
+    icon = OUTPUT / 'res/drawable/kira_icon.png'
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    icon.write_bytes(icon_bytes)
+    write_json(OUTPUT / 'official-source-integrity.json', {**pin, 'files': source_manifest})
+    return ({'version': version, 'initial_commit': commit,
+             'remote_url': 'https://github.com/xxynet/KiraAI',
              'seed_sha256': sha(seed), 'seed_size': seed.stat().st_size},
             {key: pip[key] for key in ('filename', 'sha256', 'size')} | {'version': pip['package_version']},
-            {'version': 'v3.1.2', 'sha256': DIST_SHA, 'size': dist.stat().st_size})
+            {**frontend_spec, 'version': version})
 
 
 def prepare():
